@@ -1,0 +1,1269 @@
+// Custom MCP server: unified Zotero access (search, metadata, fulltext,
+// annotations, children) across every library the API key can see.
+//
+// No library ID needs to be configured at all. Unless a tool call explicitly
+// pins a library_id, every lookup automatically checks "My Library" plus every
+// group the key has access to, and tags results with which library they came
+// from. This is slower per call (one request per library instead of one
+// total) but means you never have to look up or remember a numeric ID.
+//
+// Configuration is via environment variables:
+//
+//   ZOTERO_LOCAL      "true" to use Zotero's local API (http://127.0.0.1:23119),
+//                     "false" (default) to use the Zotero Web API (https://api.zotero.org)
+//   ZOTERO_API_KEY    Required when ZOTERO_LOCAL=false. Not needed for local reads.
+//
+// In local mode there's only ever one library (whatever's open in Zotero), so
+// none of the multi-library logic below applies there.
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { pathToFileURL } from "node:url";
+
+const API_KEY = process.env.ZOTERO_API_KEY || "";
+const USE_LOCAL = (process.env.ZOTERO_LOCAL || "false").toLowerCase() === "true";
+const BASE_URL = USE_LOCAL ? "http://127.0.0.1:23119/api" : "https://api.zotero.org";
+
+if (!USE_LOCAL && !API_KEY) {
+  console.error(
+    "[zotero-annotations] Warning: ZOTERO_API_KEY is not set. " +
+      "Required for any Web API calls. Create one at https://www.zotero.org/settings/keys"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Error formatting: turn a failed HTTP response into a concrete, debuggable
+// error — status code meaning, Zotero's own (non-confidential) error message
+// if present, and the endpoint that was hit (with the API key redacted).
+// ---------------------------------------------------------------------------
+
+const STATUS_MEANINGS = {
+  400: "Bad Request — the request was malformed (check item_key / query syntax).",
+  403: "Forbidden — invalid API key, or the key doesn't have permission for this library.",
+  404: "Not Found — no such item/collection at this path in this library.",
+  409: "Conflict — the library is locked, e.g. a sync is in progress.",
+  412: "Precondition Failed — a version/ETag mismatch (relevant only for write requests).",
+  429: "Too Many Requests — rate-limited by Zotero. Wait before retrying; reduce concurrent calls.",
+  500: "Internal Server Error — a problem on Zotero's servers, not in this code.",
+  503: "Service Unavailable — Zotero's servers are down or under maintenance.",
+};
+
+function buildApiError(url, status, statusText, bodyText) {
+  const safeUrl = API_KEY ? url.split(API_KEY).join("***REDACTED***") : url;
+
+  let zoteroMessage = null;
+  let zoteroErrorCode = null;
+  if (bodyText) {
+    try {
+      const parsed = JSON.parse(bodyText);
+      if (parsed && typeof parsed === "object") {
+        zoteroMessage = parsed.message || null;
+        zoteroErrorCode = parsed.errorCode || null;
+      }
+    } catch {
+      // Body wasn't JSON — fine, we just won't have a parsed message from it.
+    }
+  }
+
+  const meaning = STATUS_MEANINGS[status] || "Unrecognized status — see the Zotero Web API docs.";
+  const lines = [
+    `Zotero API error: HTTP ${status}${statusText ? " " + statusText : ""}`,
+    `Endpoint: ${safeUrl}`,
+    `Meaning: ${meaning}`,
+  ];
+  if (zoteroMessage) {
+    lines.push(`Zotero says: "${zoteroMessage}"${zoteroErrorCode ? ` (errorCode: ${zoteroErrorCode})` : ""}`);
+  } else if (bodyText) {
+    lines.push(`Raw response body: ${bodyText.slice(0, 300)}`);
+  }
+
+  const err = new Error(lines.join("\n"));
+  err.status = status;
+  err.zoteroMessage = zoteroMessage;
+  err.zoteroErrorCode = zoteroErrorCode;
+  return err;
+}
+
+// Fetch not scoped to any library (key info, group listing).
+async function zoteroFetchRaw(path) {
+  if (!API_KEY) {
+    throw new Error("ZOTERO_API_KEY is required for this operation.");
+  }
+  const url = `${BASE_URL}${path}`;
+  const res = await fetch(url, {
+    headers: { Accept: "application/json", "Zotero-API-Key": API_KEY },
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw buildApiError(url, res.status, res.statusText, body);
+  }
+  return res.json();
+}
+
+// Fetch scoped to one specific library. Throws an Error with a `.status`
+// property attached, so callers can distinguish "not in this library" (404)
+// from real failures (auth, network, etc.).
+async function singleFetch(type, id, path) {
+  const url = `${BASE_URL}/${type}/${encodeURIComponent(id)}${path}`;
+  const headers = { Accept: "application/json" };
+  if (!USE_LOCAL && API_KEY) headers["Zotero-API-Key"] = API_KEY;
+  const res = await fetch(url, { headers });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw buildApiError(url, res.status, res.statusText, body);
+  }
+  return res.json();
+}
+
+// ---------------------------------------------------------------------------
+// Library discovery
+// ---------------------------------------------------------------------------
+
+let cachedLibrariesPromise = null; // Promise<[{ type, id, name }]>
+
+async function getAccessibleLibraries() {
+  if (USE_LOCAL) {
+    return [{ type: "users", id: "0", name: "Local Zotero library" }];
+  }
+  // Cache the in-flight promise, not just the resolved value — if two tool
+  // calls race on the very first invocation, both await the same request
+  // instead of triggering two redundant discovery round-trips.
+  if (!cachedLibrariesPromise) {
+    cachedLibrariesPromise = (async () => {
+      const keyInfo = await zoteroFetchRaw(`/keys/${API_KEY}`);
+      const userId = String(keyInfo.userID);
+      const libs = [{ type: "users", id: userId, name: "My Library" }];
+      const groups = await zoteroFetchRaw(`/users/${userId}/groups`);
+      for (const g of groups) {
+        libs.push({ type: "groups", id: String(g.id), name: g.data.name });
+      }
+      return libs;
+    })().catch((e) => {
+      // Don't cache a failed lookup — let the next call retry from scratch
+      // (e.g. transient network issue) instead of permanently failing.
+      cachedLibrariesPromise = null;
+      throw e;
+    });
+  }
+  return cachedLibrariesPromise;
+}
+
+// If an explicit library_id is given without a type, figure out its type by
+// checking whether it matches a known accessible library; default to "group"
+// for an ID we don't recognize (e.g. a group the key can access but that
+// isn't owned by the key's own user).
+async function inferType(id) {
+  const libs = await getAccessibleLibraries();
+  const match = libs.find((l) => l.id === String(id));
+  return match ? match.type : "groups";
+}
+
+function normalizeType(explicitType) {
+  if (explicitType === "user") return "users";
+  if (explicitType === "group") return "groups";
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Input validation — reject blank/whitespace-only values with a clear error
+// instead of silently sending them to the Zotero API or silently changing
+// behavior. Two concrete bugs this closes:
+//   1. `if (explicitId)` on library_id === "" is falsy in JS, so a caller
+//      that means "pin to this library" but passes "" by mistake silently
+//      got "search every library" instead — wrong results, no error at all.
+//   2. library_type without library_id was documented as invalid ("Requires
+//      library_id to also be set") but never actually enforced.
+// ---------------------------------------------------------------------------
+
+function isBlank(value) {
+  return value === undefined || value === null || (typeof value === "string" && value.trim() === "");
+}
+
+// Throws a clear, parameter-named error on blank input; otherwise returns
+// the value (trimmed, if it's a string) so callers use the cleaned value
+// rather than one that might carry stray leading/trailing whitespace from
+// a copy-paste.
+function requireNonBlank(value, paramName) {
+  if (isBlank(value)) {
+    throw new Error(`'${paramName}' must not be empty.`);
+  }
+  return typeof value === "string" ? value.trim() : value;
+}
+
+// Validates the library_type/library_id pair before any lookup happens.
+// A missing library_id (undefined) is fine — it means "search every
+// accessible library". A *present but blank* library_id, or a library_type
+// given without library_id, are caller mistakes and should fail loudly.
+function validateLibraryParams(library_type, library_id) {
+  if (library_id !== undefined && isBlank(library_id)) {
+    throw new Error(
+      "'library_id' was provided but is empty. Omit it entirely to search every " +
+        "accessible library, or provide a real ID (see list_libraries)."
+    );
+  }
+  if (!isBlank(library_type) && isBlank(library_id)) {
+    throw new Error(
+      "'library_type' was provided without 'library_id'. library_type only makes sense " +
+        "paired with a specific library_id (see list_libraries) — omit both to search " +
+        "every accessible library."
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Single-item fetch: try one explicit library, or all accessible libraries
+// in turn until one has the item. Note that item keys are library-specific —
+// the same key cannot refer to the "same" item across two libraries. If the
+// same publication exists in multiple libraries as separate entries, that's
+// a metadata/title match, not a key match — use search_items for that.
+// ---------------------------------------------------------------------------
+
+async function fetchAcrossLibraries(path, explicitType, explicitId) {
+  validateLibraryParams(explicitType, explicitId);
+  if (explicitId) {
+    const trimmedId = explicitId.trim();
+    const type = normalizeType(explicitType) || (await inferType(trimmedId));
+    const data = await singleFetch(type, trimmedId, path);
+    return { data, library: { type, id: trimmedId } };
+  }
+
+  const libs = await getAccessibleLibraries();
+  const checked = [];
+  for (const lib of libs) {
+    try {
+      const data = await singleFetch(lib.type, lib.id, path);
+      return { data, library: lib };
+    } catch (e) {
+      if (e.status === 404) {
+        checked.push(`- ${lib.name} (${lib.type}/${lib.id}): HTTP 404${e.zoteroMessage ? ` — "${e.zoteroMessage}"` : " — not found here"}`);
+        continue;
+      }
+      // Non-404 errors (auth, rate limit, server issues) abort immediately —
+      // continuing to the next library would just mask the real problem.
+      throw e;
+    }
+  }
+  throw new Error(
+    `Item not found in any accessible library. Checked ${libs.length} ` +
+      `librar${libs.length === 1 ? "y" : "ies"}:\n${checked.join("\n")}\n\n` +
+      `If you expect this item to exist, verify the item_key is correct (it's ` +
+      `case-sensitive and library-specific), or run list_libraries to confirm ` +
+      `this API key actually has access to the library it's supposed to be in.`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Search: explicit library = search just that one; otherwise search every
+// accessible library and merge, tagging each result with its source.
+// ---------------------------------------------------------------------------
+
+async function searchAcrossLibraries(queryString, explicitType, explicitId) {
+  validateLibraryParams(explicitType, explicitId);
+  if (explicitId) {
+    const trimmedId = explicitId.trim();
+    const type = normalizeType(explicitType) || (await inferType(trimmedId));
+    const items = await singleFetch(type, trimmedId, `/items?${queryString}`);
+    return { items: items.map((it) => ({ ...it, _library: { type, id: trimmedId, name: null } })), errors: [] };
+  }
+
+  const libs = await getAccessibleLibraries();
+  const results = [];
+  const errors = [];
+  for (const lib of libs) {
+    try {
+      const items = await singleFetch(lib.type, lib.id, `/items?${queryString}`);
+      for (const it of items) results.push({ ...it, _library: lib });
+    } catch (e) {
+      // Record the failure instead of silently discarding it — a 403 (bad or
+      // expired key) shouldn't masquerade as "no results found".
+      const detail = e.zoteroMessage
+        ? `HTTP ${e.status} — "${e.zoteroMessage}"`
+        : e.message.split("\n")[0];
+      errors.push(`${lib.name} (${lib.type}/${lib.id}): ${detail}`);
+    }
+  }
+  return { items: results, errors };
+}
+
+// ---------------------------------------------------------------------------
+// Library-wide index coverage audit — addresses the bigger risk directly:
+// above explicitly cannot: a document can be missing from search results
+// entirely (not just flagged as partial) because the matching text falls
+// outside what Zotero indexed. That's invisible on a per-search basis. This
+// audit instead walks every indexable attachment (PDF, HTML snapshot, plain text) in a library up front and reports
+// completeness for all of them, independent of any particular search query.
+//
+// Scope is controlled the same way as every other tool here: pin library_id
+// to audit just one library, or omit it to audit every accessible one. No
+// separate item-count cap — the cost is bounded by how many PDF attachments
+// the requested scope actually contains, same as any other library-wide
+// operation in this file (e.g. searchAcrossLibraries).
+//
+// Covers every attachment format Zotero can build a full-text index for —
+// not just PDFs. PDFs track completeness via indexedPages/totalPages; other
+// text-bearing formats (HTML snapshots, plain text) via indexedChars/
+// totalChars. Both matter equally here: a long archived webpage (Snapshot)
+// can hit the same character-count indexing limit a long PDF hits the
+// page-count limit at — it's just a different metric for the same
+// underlying problem. classifyIndexCompleteness already handles both; this
+// only had to widen which attachments get looked at in the first place.
+// Non-text attachment types (images, media) simply come back with no
+// full-text content at all and are correctly classified as "no-index" —
+// filtering the content-type allowlist below just keeps the audit from
+// wasting calls on attachments that were never going to have text.
+// ---------------------------------------------------------------------------
+
+// Shared classification: given the same fields resolveFullText/indexingStatusLine
+// use, decide completeness as structured data (rather than a formatted
+// message) so both a single-item report and a library-wide audit can use one
+// definition of "full" / "partial" / "unknown" / "no-index".
+function classifyIndexCompleteness({ content, indexedPages, totalPages, indexedChars, totalChars }) {
+  if (!content) return { status: "no-index", pct: null };
+
+  const havePages = typeof totalPages === "number" && typeof indexedPages === "number";
+  const haveChars = typeof totalChars === "number" && typeof indexedChars === "number";
+
+  if (havePages) {
+    const pct = totalPages > 0 ? Math.round((indexedPages / totalPages) * 100) : 100;
+    return { status: indexedPages < totalPages ? "partial" : "full", pct, indexed: indexedPages, total: totalPages, unit: "pages" };
+  }
+  if (haveChars) {
+    const pct = totalChars > 0 ? Math.round((indexedChars / totalChars) * 100) : 100;
+    return { status: indexedChars < totalChars ? "partial" : "full", pct, indexed: indexedChars, total: totalChars, unit: "characters" };
+  }
+  return { status: "unknown-extent", pct: null };
+}
+
+// Content types Zotero can build a full-text index for. PDFs use
+// indexedPages/totalPages; the others use indexedChars/totalChars. Extend
+// this set if another indexable format becomes relevant later — that's the
+// only change needed, nothing else in the audit logic depends on which
+// specific types are in it.
+const INDEXABLE_CONTENT_TYPES = new Set(["application/pdf", "text/html", "text/plain"]);
+
+// Paginates through every "attachment" item in one library (Zotero returns
+// at most 100 per page) and keeps only attachments Zotero can actually
+// full-text-index (see INDEXABLE_CONTENT_TYPES above) — e.g. linked URLs
+// with no stored file, or image/media attachments, are filtered out
+// client-side. Filtered client-side rather than via a server-side query
+// parameter since Zotero's /items endpoint filtering by contentType isn't
+// verified to be supported — safer to over-fetch and filter here than
+// assume an unverified query parameter.
+async function fetchIndexableAttachments(type, id) {
+  const pageSize = 100;
+  const found = [];
+  let start = 0;
+  while (true) {
+    const page = await singleFetch(type, id, `/items?itemType=attachment&format=json&limit=${pageSize}&start=${start}`);
+    for (const it of page) {
+      if (it.data && INDEXABLE_CONTENT_TYPES.has(it.data.contentType)) found.push(it);
+    }
+    if (page.length < pageSize) break;
+    start += pageSize;
+  }
+  return found;
+}
+
+// Same "pinned vs. every accessible library" resolution used throughout
+// this file (fetchAcrossLibraries, searchAcrossLibraries), extracted here
+// since the audit needs the resolved library list itself, not just a fetch
+// result within it.
+async function resolveTargetLibraries(explicitType, explicitId) {
+  validateLibraryParams(explicitType, explicitId);
+  if (explicitId) {
+    const trimmedId = explicitId.trim();
+    const type = normalizeType(explicitType) || (await inferType(trimmedId));
+    return [{ type, id: trimmedId, name: null }];
+  }
+  return getAccessibleLibraries();
+}
+
+// Audits every indexable attachment (PDF, HTML, plain text) in one library, sequentially (not
+// Promise.all'd) to avoid bursting Zotero's API with concurrent requests —
+// we've already hit its rate limiter once in this project from repeated
+// rapid calls. A single item-level failure (e.g. a transient error on one
+// /fulltext call) is recorded and skipped rather than aborting the whole
+// library's audit.
+//
+// stopAtFirstPartial (default true): the fix for a "partial" finding is
+// always the same — raise the full-text indexing limit in Zotero Desktop
+// and reindex — regardless of how many more attachments are also affected.
+// So once one is found, continuing to check the rest of the library (or
+// further libraries) doesn't change what action to take, only how many API
+// calls it costs to learn that. Pass stopAtFirstPartial: false for the full
+// picture instead (e.g. before a big cleanup pass where you want the
+// complete list, not just confirmation that a problem exists).
+async function auditOneLibrary(lib, { stopAtFirstPartial = true } = {}) {
+  const attachments = await fetchIndexableAttachments(lib.type, lib.id);
+  const results = [];
+  for (const att of attachments) {
+    const key = att.key;
+    const title = (att.data && att.data.title) || key;
+    try {
+      const data = await singleFetch(lib.type, lib.id, `/items/${encodeURIComponent(key)}/fulltext?format=json`);
+      const classified = classifyIndexCompleteness(data || {});
+      results.push({ key, title, ...classified });
+      if (stopAtFirstPartial && classified.status === "partial") {
+        return { library: lib, results, stoppedEarly: true, totalAttachments: attachments.length };
+      }
+    } catch (e) {
+      if (e.status === 404) {
+        results.push({ key, title, status: "no-index", pct: null });
+      } else {
+        results.push({ key, title, status: "error", pct: null, error: e.message.split("\n")[0] });
+      }
+    }
+  }
+  return { library: lib, results, stoppedEarly: false, totalAttachments: attachments.length };
+}
+
+async function auditIndexCoverage(library_type, library_id, { stopAtFirstPartial = true } = {}) {
+  const targetLibs = await resolveTargetLibraries(library_type, library_id);
+  const libraries = [];
+  let stoppedEarly = false;
+  for (const lib of targetLibs) {
+    const libResult = await auditOneLibrary(lib, { stopAtFirstPartial });
+    libraries.push(libResult);
+    if (stopAtFirstPartial && libResult.stoppedEarly) {
+      stoppedEarly = true;
+      break; // the fix is already established — checking further libraries wouldn't change it
+    }
+  }
+  return { libraries, stoppedEarly, librariesSkipped: targetLibs.length - libraries.length };
+}
+
+function formatCoverageReport({ libraries, stoppedEarly, librariesSkipped }) {
+  const sections = libraries.map(({ library, results, stoppedEarly: libStoppedEarly, totalAttachments }) => {
+    const libLabel = library.name || `${library.type}/${library.id}`;
+    const full = results.filter((r) => r.status === "full").length;
+    const partial = results.filter((r) => r.status === "partial");
+    const noIndex = results.filter((r) => r.status === "no-index");
+    const unknown = results.filter((r) => r.status === "unknown-extent").length;
+    const errors = results.filter((r) => r.status === "error").length;
+
+    const lines = [`## ${libLabel}`];
+    if (libStoppedEarly) {
+      lines.push(
+        `⏹ Stopped early: found a partial index after checking ${results.length} of ${totalAttachments} ` +
+          `indexable attachment(s) — the rest weren't checked, since the fix is the same either way.`
+      );
+    } else {
+      lines.push(`Indexable attachments checked: ${results.length}`);
+    }
+    lines.push(
+      `  ✔ Fully indexed: ${full}`,
+      `  ⚠ Partially indexed: ${partial.length}`,
+      `  · No full-text index at all: ${noIndex.length}`,
+      `  ? Unknown extent (Zotero reported no indexedPages/totalPages): ${unknown}`
+    );
+    if (errors > 0) lines.push(`  ✘ Errors while checking: ${errors}`);
+
+    if (partial.length > 0) {
+      const sorted = [...partial].sort((a, b) => (a.pct ?? 0) - (b.pct ?? 0));
+      const shownCap = 20;
+      const shown = sorted.slice(0, shownCap);
+      lines.push("", "Worst-indexed items:");
+      for (const r of shown) {
+        lines.push(`  - ${r.pct}% (${r.indexed}/${r.total} ${r.unit}) — ${r.title} (${r.key})`);
+      }
+      if (sorted.length > shown.length) {
+        lines.push(`  ...and ${sorted.length - shown.length} more partially-indexed item(s) not shown.`);
+      }
+    }
+
+    if (noIndex.length > 0) {
+      const shownCap = 20;
+      const shown = noIndex.slice(0, shownCap);
+      lines.push("", "No full-text index at all:");
+      for (const r of shown) {
+        lines.push(`  - ${r.title} (${r.key})`);
+      }
+      if (noIndex.length > shown.length) {
+        lines.push(`  ...and ${noIndex.length - shown.length} more not shown.`);
+      }
+    }
+    return lines.join("\n");
+  });
+
+  let text = sections.join("\n\n");
+  if (stoppedEarly) {
+    text +=
+      `\n\n---\nFix: raise the full-text indexing limit in Zotero Desktop (Edit > Preferences > ` +
+      `Advanced > Search) and reindex the affected item(s).` +
+      (librariesSkipped > 0
+        ? ` ${librariesSkipped} further librar${librariesSkipped === 1 ? "y was" : "ies were"} not ` +
+          `checked, since a fix-worthy issue was already found — pass stop_at_first_partial: false ` +
+          `for the complete picture across everything instead.`
+        : "");
+  }
+  return text;
+}
+
+// ---------------------------------------------------------------------------
+// Case 1: items with NO attachment at all — the most basic full-text-search
+// blind spot, and the cheapest to check: Zotero's /items/top listing already
+// includes meta.numChildren per item (confirmed in Zotero's own API v3 docs),
+// so most items need zero extra requests. Only items with numChildren > 0
+// need a follow-up get_children check, since numChildren counts notes too —
+// an item could have a note but genuinely no attached file. Never stops
+// early: a missing attachment doesn't have the "same fix regardless of how
+// many more" property partial-index findings do, and the check is cheap
+// enough that exhaustive is the reasonable default anyway.
+// ---------------------------------------------------------------------------
+
+async function findItemsWithoutAttachmentsInLibrary(lib) {
+  const pageSize = 100;
+  const noAttachment = [];
+  let start = 0;
+  while (true) {
+    const page = await singleFetch(lib.type, lib.id, `/items/top?format=json&limit=${pageSize}&start=${start}`);
+    for (const it of page) {
+      if (!it.data || it.data.itemType === "attachment" || it.data.itemType === "note") continue;
+      const numChildren = (it.meta && it.meta.numChildren) || 0;
+      const title = it.data.title || "(untitled)";
+      if (numChildren === 0) {
+        noAttachment.push({ key: it.key, title });
+        continue;
+      }
+      // numChildren > 0 could be all notes, no actual file — only these
+      // ambiguous cases need the extra per-item request.
+      const children = await singleFetch(lib.type, lib.id, `/items/${encodeURIComponent(it.key)}/children?format=json&limit=100`);
+      const hasAttachment = children.some((c) => c.data && c.data.itemType === "attachment");
+      if (!hasAttachment) noAttachment.push({ key: it.key, title });
+    }
+    if (page.length < pageSize) break;
+    start += pageSize;
+  }
+  return noAttachment;
+}
+
+async function findItemsWithoutAttachments(library_type, library_id) {
+  const targetLibs = await resolveTargetLibraries(library_type, library_id);
+  const libraries = [];
+  for (const lib of targetLibs) {
+    libraries.push({ library: lib, items: await findItemsWithoutAttachmentsInLibrary(lib) });
+  }
+  return libraries;
+}
+
+// ---------------------------------------------------------------------------
+// Cases 2 & 3 combined: auditIndexCoverage's single scan already classifies
+// every indexable attachment as full / partial / no-index / unknown in one
+// pass, so "case 2" and "case 3" were never actually separate calls — they're
+// the same data. Rather than two async functions that would each redundantly
+// re-run the whole scan if both were used together, these are plain
+// synchronous filters over a result you already fetched once.
+// ---------------------------------------------------------------------------
+
+function filterUnindexed(auditResult) {
+  return auditResult.libraries.map(({ library, results }) => ({
+    library,
+    items: results.filter((r) => r.status === "no-index"),
+  }));
+}
+
+function filterPartiallyIndexed(auditResult) {
+  return auditResult.libraries.map(({ library, results }) => ({
+    library,
+    items: results.filter((r) => r.status === "partial"),
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// The wrapper: combines all three cases into one report. All three included
+// by default — explicitly opt OUT per case, rather than opting in, since
+// the whole point is that skipping any of them silently is what created the
+// blind spots in the first place (no-attachment and no-index are both
+// "search will just find nothing here," which is easy to mistake for "there
+// was nothing to find").
+//
+// Cost-wise: case 1 is its own cheap pass (mostly free, per findItemsWithoutAttachments
+// above). Cases 2+3 are ONE scan (auditIndexCoverage) — there was never a
+// separate call to make for "just case 2" or "just case 3" in the first
+// place, only different filters over the same result (see filterUnindexed /
+// filterPartiallyIndexed above).
+// ---------------------------------------------------------------------------
+
+async function auditLibraryCompleteness(
+  library_type,
+  library_id,
+  { checkNoAttachment = true, checkNoIndex = true, checkPartial = true, stopAtFirstPartial = true } = {}
+) {
+  const result = { noAttachment: null, indexAudit: null };
+  if (checkNoAttachment) {
+    result.noAttachment = await findItemsWithoutAttachments(library_type, library_id);
+  }
+  if (checkNoIndex || checkPartial) {
+    result.indexAudit = await auditIndexCoverage(library_type, library_id, { stopAtFirstPartial });
+  }
+  return result;
+}
+
+function formatCompletenessReport({ noAttachment, indexAudit }, { checkNoIndex = true, checkPartial = true } = {}) {
+  const sections = [];
+
+  if (noAttachment) {
+    const parts = noAttachment.map(({ library, items }) => {
+      const libLabel = library.name || `${library.type}/${library.id}`;
+      const lines = [`### ${libLabel}`, `Items with no attachment at all: ${items.length}`];
+      if (items.length > 0) {
+        const shown = items.slice(0, 20);
+        for (const it of shown) lines.push(`  - ${it.title} (${it.key})`);
+        if (items.length > shown.length) lines.push(`  ...and ${items.length - shown.length} more not shown.`);
+      }
+      return lines.join("\n");
+    });
+    sections.push(["## Case 1 — No attachment at all (invisible to any full-text search)", ...parts].join("\n\n"));
+  }
+
+  if (indexAudit) {
+    // Reuse the existing per-library breakdown, but let checkNoIndex/checkPartial
+    // control which pieces actually get displayed — the scan itself already
+    // produced both, so this is purely a display filter, not a re-check.
+    const filtered = {
+      ...indexAudit,
+      libraries: indexAudit.libraries.map((libResult) => ({
+        ...libResult,
+        results: libResult.results.filter((r) => {
+          if (r.status === "no-index") return checkNoIndex;
+          if (r.status === "partial") return checkPartial;
+          return true;
+        }),
+      })),
+    };
+    sections.push(["## Case 2 & 3 — Attachments that exist but aren't (fully) indexed", formatCoverageReport(filtered)].join("\n\n"));
+  }
+
+  return sections.join("\n\n---\n\n");
+}
+
+// A 404 on /fulltext is ambiguous by itself: it can mean "item not in this
+// library" OR "item exists but has no full-text index there". This function
+// disambiguates with a follow-up existence check on /items/<key> instead of
+// guessing, and returns a structured result the tool handler formats.
+// ---------------------------------------------------------------------------
+
+async function resolveFullText(item_key, library_type, library_id) {
+  const key = requireNonBlank(item_key, "item_key");
+  try {
+    const { data, library } = await fetchAcrossLibraries(
+      `/items/${encodeURIComponent(key)}/fulltext?format=json`,
+      library_type,
+      library_id
+    );
+    if (!data || !data.content) {
+      return { status: "no-index", library };
+    }
+    return {
+      status: "content",
+      library,
+      content: data.content,
+      // Zotero reports how much of the source was actually indexed vs. how
+      // much exists in total: indexedPages/totalPages for PDFs,
+      // indexedChars/totalChars for text-based formats. Carrying these
+      // through lets formatFullTextResult warn when content is a partial
+      // excerpt rather than the complete document.
+      indexedPages: data.indexedPages,
+      totalPages: data.totalPages,
+      indexedChars: data.indexedChars,
+      totalChars: data.totalChars,
+    };
+  } catch (e) {
+    try {
+      const { library } = await fetchAcrossLibraries(`/items/${encodeURIComponent(key)}?format=json`, library_type, library_id);
+      return { status: "exists-no-index", library };
+    } catch (e2) {
+      return { status: "not-found", detail: e2.message };
+    }
+  }
+}
+
+// Always returns a status line describing how much of the source Zotero
+// actually indexed — not just when it detects a shortfall. This matters
+// because the API doesn't always include indexedPages/totalPages or
+// indexedChars/totalChars at all (observed live on NASA/SP-2016-6105-SUPPL
+// Vol. 1 — a ~380+ page document that returned only 248,610 characters,
+// cut off mid-sentence, with no indexing fields in the response). Staying
+// silent in that case would look identical to "verified complete", which
+// is worse than not knowing. Three outcomes:
+//   1. indexed < total            -> ⚠️ explicit partial-index warning
+//   2. indexed === total          -> ℹ️ confirms it really is complete
+//   3. no indexing fields at all  -> ℹ️ flags that completeness is UNKNOWN,
+//                                     so a long, abruptly-ending result
+//                                     isn't mistaken for a full document
+function indexingStatusLine({ indexedPages, totalPages, indexedChars, totalChars }) {
+  const havePages = typeof totalPages === "number" && typeof indexedPages === "number";
+  const haveChars = typeof totalChars === "number" && typeof indexedChars === "number";
+
+  if (havePages) {
+    if (indexedPages < totalPages) {
+      return (
+        `⚠️ Partial index: Zotero indexed only ${indexedPages} of ${totalPages} pages. ` +
+        `The text below is an excerpt, not the complete document — most likely because it ` +
+        `exceeds the full-text indexing limit configured in Zotero Desktop ` +
+        `(Edit > Preferences > Advanced > Search).`
+      );
+    }
+    return `ℹ️ Fully indexed: ${indexedPages} of ${totalPages} pages.`;
+  }
+  if (haveChars) {
+    if (indexedChars < totalChars) {
+      return (
+        `⚠️ Partial index: Zotero indexed only ${indexedChars} of ${totalChars} characters. ` +
+        `The text below is an excerpt, not the complete document — most likely because it ` +
+        `exceeds the full-text indexing limit configured in Zotero Desktop ` +
+        `(Edit > Preferences > Advanced > Search).`
+      );
+    }
+    return `ℹ️ Fully indexed: ${indexedChars} of ${totalChars} characters.`;
+  }
+  return (
+    `ℹ️ Zotero's API did not report indexing extent for this item (no indexedPages/totalPages ` +
+    `or indexedChars/totalChars in the response) — completeness cannot be verified from metadata. ` +
+    `If this is a long document and the text below ends abruptly, treat it as a possible partial ` +
+    `excerpt rather than the complete document.`
+  );
+}
+
+function formatFullTextResult(result, item_key) {
+  const libLabel = (lib) => lib.name || `${lib.type}/${lib.id}`;
+  switch (result.status) {
+    case "content": {
+      const status = indexingStatusLine(result);
+      return `${status}\n\n${result.content}`;
+    }
+    case "no-index":
+      return (
+        `Item found in library "${libLabel(result.library)}", but Zotero has no full-text ` +
+        `index for it (empty response from /fulltext). This can happen if the file hasn't ` +
+        `finished indexing yet, or if it's a link attachment rather than a stored file.`
+      );
+    case "exists-no-index":
+      return (
+        `Item exists in library "${libLabel(result.library)}", but Zotero has no full-text ` +
+        `index for it there (HTTP 404 on the /fulltext endpoint specifically). This is common ` +
+        `for link/URL attachments, or files Zotero hasn't finished indexing yet.`
+      );
+    case "not-found":
+      return (
+        `Confirmed: item_key '${item_key}' does not exist in any accessible library ` +
+        `(checked both /fulltext and /items directly).\n\n${result.detail}`
+      );
+  }
+}
+
+// Resolves the `limit` search parameter, defaulting to 10. Validates
+// explicitly rather than `limit || 10`, which would silently coerce a
+// deliberately-passed 0 into the default — 0 is falsy in JS, so that bug
+// would be invisible to a caller who has a real reason to pass it.
+function resolveSearchLimit(limit) {
+  if (limit === undefined) return 10;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error(`'limit' must be a positive integer if provided (got: ${limit}).`);
+  }
+  return limit;
+}
+
+// Resolves the optional `tag` filter: trims it, and treats a whitespace-only
+// value as "no filter" (returns undefined) rather than sending a tag that
+// can never match anything and silently producing zero results.
+function resolveSearchTag(tag) {
+  if (typeof tag !== "string") return tag;
+  const trimmed = tag.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+// library_id/library_type deliberately stay untightened here (no .min(1),
+// no cross-field .refine()): inputSchema is a flat map of independent Zod
+// fields, not a single z.object(...) that could express "library_type
+// requires library_id" as one rule spanning both. That cross-field pairing
+// check — plus rejecting library_id === "" specifically, since Zod would
+// otherwise accept it as a valid (if empty) string — stays in
+// validateLibraryParams() in the handler/fetch layer below.
+const libraryParams = {
+  library_type: z
+    .enum(["user", "group"])
+    .optional()
+    .describe(
+      "Rarely needed: pins the search/lookup to just this library type instead of " +
+        "checking all accessible libraries. Requires library_id to also be set — " +
+        "providing this without library_id is rejected with an error."
+    ),
+  library_id: z
+    .string()
+    .optional()
+    .describe(
+      "Pin the search/lookup to one specific library ID instead of checking all " +
+        "accessible libraries. Use list_libraries to see valid IDs. Omit entirely to " +
+        "search everything and see which library each result came from — do not pass " +
+        "an empty string for that; it's rejected with an error instead of silently " +
+        "falling back to 'search everything'."
+    ),
+};
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+function formatCreators(creators) {
+  if (!creators || creators.length === 0) return "No authors";
+  return creators
+    .map((c) => {
+      if (c.name) return c.name;
+      return [c.lastName, c.firstName].filter(Boolean).join(", ");
+    })
+    .join("; ");
+}
+
+function libraryTag(item) {
+  const lib = item._library;
+  if (!lib) return "";
+  const label = lib.name || `${lib.type}/${lib.id}`;
+  return ` | **Library**: ${label}`;
+}
+
+function formatItemSummary(item) {
+  const d = item.data;
+  const lines = [`## ${d.title || d.filename || "Untitled"}`];
+  lines.push(
+    `**Type**: ${d.itemType} | **Date**: ${d.date || ""} | **Key**: \`${item.key}\`${libraryTag(item)}`
+  );
+  lines.push(`**Authors**: ${formatCreators(d.creators)}`);
+  if (d.publicationTitle) lines.push(`**Source**: ${d.publicationTitle}`);
+  if (d.abstractNote) {
+    lines.push(`\n${d.abstractNote.slice(0, 300)}${d.abstractNote.length > 300 ? "..." : ""}`);
+  }
+  if (d.tags && d.tags.length > 0) {
+    lines.push(`\n**Tags**: ${d.tags.map((t) => `\`${t.tag}\``).join(" ")}`);
+  }
+  return lines.join("\n");
+}
+
+function formatItemMetadata(item) {
+  const d = item.data;
+  const lines = [`## ${d.title || d.filename || "Untitled"}`];
+  lines.push(`Item Key: \`${item.key}\`${libraryTag(item)}`);
+  lines.push(`Type: ${d.itemType}`);
+  lines.push(`Date: ${d.date || "No date"}`);
+  if (d.creators && d.creators.length > 0) {
+    lines.push(`Authors: ${formatCreators(d.creators)}`);
+  }
+  if (d.publicationTitle) lines.push(`Source: ${d.publicationTitle}`);
+  if (d.abstractNote) lines.push(`\nAbstract: ${d.abstractNote}`);
+
+  const identifiers = [];
+  if (d.url) identifiers.push(`URL: ${d.url}`);
+  if (d.DOI) identifiers.push(`DOI: ${d.DOI}`);
+  if (d.ISBN) identifiers.push(`ISBN: ${d.ISBN}`);
+  if (identifiers.length > 0) lines.push(`\n### Identifiers\n${identifiers.join("\n")}`);
+
+  if (d.tags && d.tags.length > 0) lines.push(`\n### Tags\n${d.tags.map((t) => t.tag).join(", ")}`);
+  if (typeof d.numChildren === "number") {
+    lines.push(`\n### Additional Information\nNumber of notes/attachments: ${d.numChildren}`);
+  }
+  return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Server + tools
+// ---------------------------------------------------------------------------
+
+const server = new McpServer({ name: "zotero-annotations", version: "2.0.0" });
+
+server.registerTool(
+  "list_libraries",
+  {
+    title: "List accessible Zotero libraries",
+    description:
+      "Discover which libraries this API key can access: the personal 'My Library' " +
+      "and every group (e.g. DarTwin) the key has permission to read. Useful for " +
+      "reference, though other tools no longer require a library_id at all — they " +
+      "check every accessible library automatically by default.",
+    inputSchema: {},
+  },
+  async () => {
+    if (USE_LOCAL) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: "Local mode only ever exposes the single library currently open in Zotero.",
+          },
+        ],
+      };
+    }
+    const libs = await getAccessibleLibraries();
+    const text = libs
+      .map((l) => `- **${l.name}**\n  library_type: ${l.type === "groups" ? "group" : "user"}\n  library_id: ${l.id}`)
+      .join("\n");
+    return { content: [{ type: "text", text }] };
+  }
+);
+
+// Small, separately-testable piece: the reminder shown when a full-text
+// search ran without check_library_coverage — named so it's easy to find
+// and verify in isolation, same reasoning as resolveSearchLimit/resolveSearchTag.
+function coverageNotCheckedReminder(qmode) {
+  if (qmode !== "everything") return "";
+  return (
+    "\n\nℹ️ Library-wide completeness was not checked before this search (check_library_coverage " +
+    "was not set to true) — a relevant document could be missing from these results entirely, either " +
+    "because it has no attachment at all, or because its matching text falls outside what Zotero indexed."
+  );
+}
+
+server.registerTool(
+  "search_items",
+  {
+    title: "Search across Zotero libraries",
+    description:
+      "Search for items by text query. By default, searches every library the API " +
+      "key can access (My Library + every group) and tags each result with its " +
+      "source library. Pass library_id to restrict to just one library. When " +
+      "qmode is 'everything', a free reminder is included noting that a relevant " +
+      "document could be missing from these results entirely — either because it has " +
+      "no attachment at all, or because its matching text falls outside what Zotero " +
+      "indexed. Set check_library_coverage to true to actually verify this across the " +
+      "searched scope (same as audit_index_coverage): items with no attachment, " +
+      "attachments with no full-text index, and attachments only partially indexed — " +
+      "all three checked by default, each can be turned off explicitly.",
+    inputSchema: {
+      query: z.string().trim().min(1).describe("Search text (non-empty)"),
+      qmode: z
+        .enum(["titleCreatorYear", "everything"])
+        .optional()
+        .describe("Search mode (default: titleCreatorYear)"),
+      tag: z.string().trim().optional().describe("Filter results to items with this tag"),
+      limit: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("Max results per library to return, must be a positive integer (default: 10)"),
+      check_library_coverage: z
+        .boolean()
+        .optional()
+        .describe(
+          "If true, also audits the searched scope for full-text-search blind spots not just among " +
+            "the matched results: items with no attachment at all, attachments with no full-text index, " +
+            "and attachments only partially indexed. All three checked by default — see " +
+            "check_no_attachment / check_no_index / check_partial to turn any off explicitly. Default: false."
+        ),
+      check_no_attachment: z
+        .boolean()
+        .optional()
+        .describe("Only relevant when check_library_coverage is true. Include items with no attachment at all. Default: true."),
+      check_no_index: z
+        .boolean()
+        .optional()
+        .describe("Only relevant when check_library_coverage is true. Include attachments with no full-text index at all. Default: true."),
+      check_partial: z
+        .boolean()
+        .optional()
+        .describe("Only relevant when check_library_coverage is true. Include attachments that are only partially indexed. Default: true."),
+      stop_at_first_partial: z
+        .boolean()
+        .optional()
+        .describe(
+          "Only relevant when check_library_coverage is true. Stop checking further attachments once " +
+            "one is found only partially indexed — the fix (raise Zotero's indexing limit, reindex) is " +
+            "the same regardless of how many more are affected, so continuing is usually wasted API " +
+            "calls. Never stops for a missing attachment or a missing index — only for a confirmed " +
+            "partial one. Default: true. Set to false for the complete picture instead of just a yes/no."
+        ),
+      ...libraryParams,
+    },
+  },
+  async ({
+    query,
+    qmode,
+    tag,
+    limit,
+    check_library_coverage,
+    check_no_attachment,
+    check_no_index,
+    check_partial,
+    stop_at_first_partial,
+    library_type,
+    library_id,
+  }) => {
+    const q = requireNonBlank(query, "query");
+    const resolvedLimit = resolveSearchLimit(limit);
+    const resolvedTag = resolveSearchTag(tag);
+    const resolvedQmode = qmode || "titleCreatorYear";
+
+    const params = new URLSearchParams({
+      q,
+      qmode: resolvedQmode,
+      format: "json",
+      limit: String(resolvedLimit),
+    });
+    if (resolvedTag) params.set("tag", resolvedTag);
+
+    const { items, errors } = await searchAcrossLibraries(params.toString(), library_type, library_id);
+
+    let errorNote = "";
+    if (errors.length > 0) {
+      errorNote = `\n\n⚠️ Some libraries could not be searched:\n${errors.map((e) => `- ${e}`).join("\n")}`;
+    }
+
+    let coverageNote = "";
+    if (check_library_coverage) {
+      const opts = {
+        checkNoAttachment: check_no_attachment !== false,
+        checkNoIndex: check_no_index !== false,
+        checkPartial: check_partial !== false,
+        stopAtFirstPartial: stop_at_first_partial !== false,
+      };
+      const completeness = await auditLibraryCompleteness(library_type, library_id, opts);
+      coverageNote = `\n\n---\n## Library-wide completeness (independent of this search's matches)\n\n${formatCompletenessReport(completeness, opts)}`;
+    } else {
+      coverageNote = coverageNotCheckedReminder(resolvedQmode);
+    }
+
+    if (items.length === 0) {
+      return {
+        content: [
+          { type: "text", text: `No items found matching your query: '${q}'${errorNote}${coverageNote}` },
+        ],
+      };
+    }
+    const text =
+      `# Search Results for: '${q}'\n\nFound ${items.length} items.\n\n` +
+      `Use item keys with item_metadata, item_fulltext, or get_annotations for more details.\n\n` +
+      items.map(formatItemSummary).join("\n\n") +
+      errorNote +
+      coverageNote;
+    return { content: [{ type: "text", text }] };
+  }
+);
+
+server.registerTool(
+  "item_metadata",
+  {
+    title: "Get item metadata",
+    description:
+      "Get full metadata (title, authors, date, identifiers, tags) for a specific " +
+      "Zotero item. By default checks every accessible library until it finds the " +
+      "item; pass library_id to skip straight to one library.",
+    inputSchema: {
+      item_key: z.string().trim().min(1).describe("The Zotero item key (non-empty)"),
+      ...libraryParams,
+    },
+  },
+  async ({ item_key, library_type, library_id }) => {
+    const key = requireNonBlank(item_key, "item_key");
+    const { data } = await fetchAcrossLibraries(`/items/${encodeURIComponent(key)}?format=json`, library_type, library_id);
+    return { content: [{ type: "text", text: formatItemMetadata(data) }] };
+  }
+);
+
+server.registerTool(
+  "item_fulltext",
+  {
+    title: "Get item full text",
+    description:
+      "Get the indexed full-text content of a Zotero attachment item (e.g. PDF text), " +
+      "if Zotero has built a full-text index for it. Pass the attachment's item key. " +
+      "By default checks every accessible library. The returned text is always prefixed " +
+      "with a one-line indexing status: ⚠️ if the source was only partially indexed " +
+      "(exceeded Zotero's configured page/character indexing limit), ℹ️ confirming full " +
+      "coverage if it was, or ℹ️ noting that Zotero's API reported no indexing extent at " +
+      "all (in which case a long, abruptly-ending result should be treated as possibly " +
+      "incomplete). Check this line before treating the content as the complete document.",
+    inputSchema: {
+      item_key: z.string().trim().min(1).describe("The Zotero attachment item key (non-empty)"),
+      ...libraryParams,
+    },
+  },
+  async ({ item_key, library_type, library_id }) => {
+    const result = await resolveFullText(item_key, library_type, library_id);
+    return { content: [{ type: "text", text: formatFullTextResult(result, item_key) }] };
+  }
+);
+
+server.registerTool(
+  "get_annotations",
+  {
+    title: "Get PDF annotations (highlights + notes)",
+    description:
+      "Fetch all highlights and margin notes (annotations) belonging to a specific " +
+      "Zotero PDF ATTACHMENT item. Important: pass the attachment's item key (the PDF " +
+      "item itself), not the parent bibliographic item's key. By default checks every " +
+      "accessible library.",
+    inputSchema: {
+      attachment_key: z.string().trim().min(1).describe("The Zotero item key of the PDF attachment, non-empty (e.g. 'QRVTK22D')"),
+      ...libraryParams,
+    },
+  },
+  async ({ attachment_key, library_type, library_id }) => {
+    const key = requireNonBlank(attachment_key, "attachment_key");
+    const { data: children, library } = await fetchAcrossLibraries(
+      `/items/${encodeURIComponent(key)}/children?format=json&limit=100`,
+      library_type,
+      library_id
+    );
+    const annotations = children.filter((item) => item.data && item.data.itemType === "annotation");
+
+    if (annotations.length === 0) {
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              "No annotations found for this attachment. Either it has none, or this key " +
+              "belongs to something other than a PDF attachment (try get_children first).",
+          },
+        ],
+      };
+    }
+
+    annotations.sort((a, b) => {
+      const sa = a.data.annotationSortIndex || "";
+      const sb = b.data.annotationSortIndex || "";
+      return sa.localeCompare(sb);
+    });
+
+    const formatted =
+      `Found in library: ${library.name || `${library.type}/${library.id}`}\n\n` +
+      annotations
+        .map((item) => {
+          const d = item.data;
+          const lines = [`Key: ${item.key}`];
+          if (d.annotationType) lines.push(`Type: ${d.annotationType}`);
+          if (d.annotationPageLabel) lines.push(`Page: ${d.annotationPageLabel}`);
+          if (d.annotationColor) lines.push(`Color: ${d.annotationColor}`);
+          if (d.annotationText) lines.push(`Highlighted text: "${d.annotationText}"`);
+          if (d.annotationComment) lines.push(`Note: ${d.annotationComment}`);
+          return lines.join("\n");
+        })
+        .join("\n\n---\n\n");
+
+    return { content: [{ type: "text", text: formatted }] };
+  }
+);
+
+server.registerTool(
+  "get_children",
+  {
+    title: "List all children of a Zotero item",
+    description:
+      "List all child items (attachments, notes, annotations) of a given Zotero item " +
+      "key. Useful for figuring out which key to pass to get_annotations. By default " +
+      "checks every accessible library.",
+    inputSchema: {
+      item_key: z.string().trim().min(1).describe("The Zotero item key to inspect (non-empty)"),
+      ...libraryParams,
+    },
+  },
+  async ({ item_key, library_type, library_id }) => {
+    const key = requireNonBlank(item_key, "item_key");
+    const { data: children, library } = await fetchAcrossLibraries(
+      `/items/${encodeURIComponent(key)}/children?format=json&limit=100`,
+      library_type,
+      library_id
+    );
+    if (children.length === 0) {
+      return { content: [{ type: "text", text: "This item has no children." }] };
+    }
+    const summary =
+      `Found in library: ${library.name || `${library.type}/${library.id}`}\n\n` +
+      children
+        .map((c) => {
+          const d = c.data;
+          const label = d.title || d.annotationType || d.note?.slice(0, 60) || "(untitled)";
+          return `${d.itemType} | key: ${c.key} | ${label}`;
+        })
+        .join("\n");
+    return { content: [{ type: "text", text: summary }] };
+  }
+);
+
+server.registerTool(
+  "audit_index_coverage",
+  {
+    title: "Audit full-text search completeness",
+    description:
+      "Checks the given scope for full-text-search blind spots: items with no attachment at all, " +
+      "attachments with no full-text index, and attachments only partially indexed. All three " +
+      "checked by default — pass check_no_attachment / check_no_index / check_partial as false to " +
+      "turn any off explicitly. Independent of any search query — this is what catches a document " +
+      "that would be silently missing from qmode='everything' search results, which no per-search " +
+      "check can detect on its own. By default audits every accessible library; pass library_id to " +
+      "scope to just one. By default stops checking further attachments once one is found only " +
+      "partially indexed (the fix is the same regardless of how many more are affected) — never " +
+      "stops for a missing attachment or a missing index, only for a confirmed partial one. Set " +
+      "stop_at_first_partial to false for the complete picture instead.",
+    inputSchema: {
+      check_no_attachment: z.boolean().optional().describe("Include items with no attachment at all. Default: true."),
+      check_no_index: z.boolean().optional().describe("Include attachments with no full-text index at all. Default: true."),
+      check_partial: z.boolean().optional().describe("Include attachments that are only partially indexed. Default: true."),
+      stop_at_first_partial: z
+        .boolean()
+        .optional()
+        .describe(
+          "Stop checking further attachments once one is found only partially indexed. Never stops " +
+            "for a missing attachment or a missing index. Default: true. Set to false for the " +
+            "complete picture across the whole scope."
+        ),
+      ...libraryParams,
+    },
+  },
+  async ({ check_no_attachment, check_no_index, check_partial, stop_at_first_partial, library_type, library_id }) => {
+    const opts = {
+      checkNoAttachment: check_no_attachment !== false,
+      checkNoIndex: check_no_index !== false,
+      checkPartial: check_partial !== false,
+      stopAtFirstPartial: stop_at_first_partial !== false,
+    };
+    const completeness = await auditLibraryCompleteness(library_type, library_id, opts);
+    return { content: [{ type: "text", text: formatCompletenessReport(completeness, opts) }] };
+  }
+);
+
+// Only actually start serving over stdio when this file is run directly
+// (e.g. `node index.js`), not when it's imported elsewhere — such as by the
+// test suite, which imports these functions to test them in isolation.
+const isMainModule = import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMainModule) {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+export {
+  buildApiError,
+  normalizeType,
+  inferType,
+  isBlank,
+  requireNonBlank,
+  validateLibraryParams,
+  resolveSearchLimit,
+  resolveSearchTag,
+  server,
+  singleFetch,
+  zoteroFetchRaw,
+  getAccessibleLibraries,
+  fetchAcrossLibraries,
+  searchAcrossLibraries,
+  resolveFullText,
+  formatFullTextResult,
+  indexingStatusLine,
+  formatCreators,
+  formatItemSummary,
+  formatItemMetadata,
+  libraryTag,
+  classifyIndexCompleteness,
+  fetchIndexableAttachments,
+  resolveTargetLibraries,
+  auditOneLibrary,
+  auditIndexCoverage,
+  formatCoverageReport,
+  coverageNotCheckedReminder,
+  findItemsWithoutAttachmentsInLibrary,
+  findItemsWithoutAttachments,
+  filterUnindexed,
+  filterPartiallyIndexed,
+  auditLibraryCompleteness,
+  formatCompletenessReport,
+};
