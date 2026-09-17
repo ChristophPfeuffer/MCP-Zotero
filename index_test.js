@@ -201,18 +201,257 @@ test("resolveSearchTag: passes through undefined unchanged (tag was never provid
   assert.equal(resolveSearchTag(undefined), undefined);
 });
 
-test("formatCreators handles missing, single-name, and multi-creator cases", async () => {
-  const { formatCreators } = await freshImport({});
-  assert.equal(formatCreators(undefined), "No authors");
-  assert.equal(formatCreators([]), "No authors");
-  assert.equal(formatCreators([{ name: "DarTwin Consortium" }]), "DarTwin Consortium");
+// ---------------------------------------------------------------------------
+// Creator resolution (authors, editors, translators, ...) — replaces the old
+// formatCreators, which flattened every creatorType into a single
+// "Authors: ..." line regardless of role. Confirmed live against Zotero item
+// ASVA55BZ (2026-09-16): editors Dingel and Solberg were correctly typed
+// "editor" in Zotero itself, but formatCreators ignored creatorType entirely
+// and printed them under "Authors:" — a tool bug, not a Zotero data error.
+//
+// creatorDisplayName -> extractCreatorsByType -> {creatorsOfType, creatorFields,
+// formatCreatorLines}. Extraction is separated from lookup (creatorsOfType,
+// for "give me just the authors") and from full retrieval (creatorFields for
+// a fixed-shape structured record e.g. CSV export; formatCreatorLines for a
+// human-readable multi-line rendering) so each caller pulls only what it
+// needs and none of them re-implements the grouping logic.
+// ---------------------------------------------------------------------------
+
+test("creatorDisplayName: prefers .name (a single-field/institutional creator) over first/last", async () => {
+  const { creatorDisplayName } = await freshImport({});
+  assert.equal(creatorDisplayName({ name: "DarTwin Consortium" }), "DarTwin Consortium");
   assert.equal(
-    formatCreators([
-      { firstName: "Michael", lastName: "Grieves" },
-      { firstName: "John", lastName: "Vickers" },
-    ]),
-    "Grieves, Michael; Vickers, John"
+    creatorDisplayName({ name: "DarTwin Consortium", firstName: "Should", lastName: "Be Ignored" }),
+    "DarTwin Consortium"
   );
+});
+
+test("creatorDisplayName: joins lastName, firstName when no .name is present", async () => {
+  const { creatorDisplayName } = await freshImport({});
+  assert.equal(creatorDisplayName({ firstName: "Michael", lastName: "Grieves" }), "Grieves, Michael");
+});
+
+test("creatorDisplayName: handles a lastName-only or firstName-only creator without a stray comma", async () => {
+  const { creatorDisplayName } = await freshImport({});
+  assert.equal(creatorDisplayName({ lastName: "Grieves" }), "Grieves");
+  assert.equal(creatorDisplayName({ firstName: "Michael" }), "Michael");
+});
+
+test("creatorDisplayName: falls back to an explicit placeholder for an unnamed or malformed creator, never an empty string", async () => {
+  const { creatorDisplayName } = await freshImport({});
+  assert.equal(creatorDisplayName({}), "(unnamed creator)");
+  assert.equal(creatorDisplayName({ creatorType: "author" }), "(unnamed creator)");
+  assert.equal(creatorDisplayName(null), "(unnamed creator)");
+  assert.equal(creatorDisplayName(undefined), "(unnamed creator)");
+  assert.equal(creatorDisplayName("not an object"), "(unnamed creator)");
+  assert.equal(creatorDisplayName(42), "(unnamed creator)");
+});
+
+test("extractCreatorsByType: groups creators into a Map keyed by creatorType", async () => {
+  const { extractCreatorsByType } = await freshImport({});
+  const byType = extractCreatorsByType([
+    { creatorType: "author", firstName: "Michael", lastName: "Grieves" },
+    { creatorType: "editor", firstName: "Edward", lastName: "Dingel" },
+  ]);
+  assert.deepEqual(byType.get("author"), ["Grieves, Michael"]);
+  assert.deepEqual(byType.get("editor"), ["Dingel, Edward"]);
+});
+
+test("extractCreatorsByType: this is exactly the ASVA55BZ case — editors stay under 'editor', never fold into 'author'", async () => {
+  const { extractCreatorsByType } = await freshImport({});
+  const byType = extractCreatorsByType([
+    { creatorType: "editor", firstName: "Edward", lastName: "Dingel" },
+    { creatorType: "editor", firstName: "Susanne", lastName: "Solberg" },
+  ]);
+  assert.equal(byType.has("author"), false);
+  assert.deepEqual(byType.get("editor"), ["Dingel, Edward", "Solberg, Susanne"]);
+});
+
+test("extractCreatorsByType: preserves multiple creators of the same type, in input order", async () => {
+  const { extractCreatorsByType } = await freshImport({});
+  const byType = extractCreatorsByType([
+    { creatorType: "author", lastName: "Grieves" },
+    { creatorType: "author", lastName: "Vickers" },
+    { creatorType: "author", lastName: "Helton" },
+  ]);
+  assert.deepEqual(byType.get("author"), ["Grieves", "Vickers", "Helton"]);
+});
+
+test("extractCreatorsByType: a missing or blank creatorType is grouped under 'unknown', never silently dropped", async () => {
+  const { extractCreatorsByType } = await freshImport({});
+  const byType = extractCreatorsByType([
+    { lastName: "NoType" },
+    { creatorType: "", lastName: "BlankType" },
+    { creatorType: "   ", lastName: "WhitespaceType" },
+  ]);
+  assert.deepEqual(byType.get("unknown"), ["NoType", "BlankType", "WhitespaceType"]);
+});
+
+test("extractCreatorsByType: an unrecognized/non-standard creatorType keeps its own key, not folded into 'unknown'", async () => {
+  const { extractCreatorsByType } = await freshImport({});
+  const byType = extractCreatorsByType([{ creatorType: "castMember", lastName: "SomeoneNew" }]);
+  assert.deepEqual(byType.get("castMember"), ["SomeoneNew"]);
+  assert.equal(byType.has("unknown"), false);
+});
+
+test("extractCreatorsByType: empty, null, or undefined creators list returns an empty Map, not an error", async () => {
+  const { extractCreatorsByType } = await freshImport({});
+  assert.equal(extractCreatorsByType([]).size, 0);
+  assert.equal(extractCreatorsByType(null).size, 0);
+  assert.equal(extractCreatorsByType(undefined).size, 0);
+});
+
+test("extractCreatorsByType: internal grouping invariant — every input creator ends up counted exactly once across all buckets", async () => {
+  const { extractCreatorsByType } = await freshImport({});
+  const creators = [
+    { creatorType: "author", lastName: "A" },
+    { creatorType: "author", lastName: "B" },
+    { creatorType: "editor", lastName: "C" },
+    { lastName: "D" }, // -> unknown
+  ];
+  const byType = extractCreatorsByType(creators);
+  const total = [...byType.values()].reduce((n, arr) => n + arr.length, 0);
+  assert.equal(total, creators.length);
+});
+
+test("extractCreatorsByType: rejects a non-array, non-null/undefined 'creators' argument instead of silently returning nothing useful", async () => {
+  const { extractCreatorsByType } = await freshImport({});
+  assert.throws(() => extractCreatorsByType("not an array"), /'creators' must be an array/);
+  assert.throws(() => extractCreatorsByType({ 0: "x" }), /'creators' must be an array/);
+  assert.throws(() => extractCreatorsByType(42), /'creators' must be an array/);
+});
+
+test("creatorsOfType: returns just the display names for the requested role", async () => {
+  const { creatorsOfType } = await freshImport({});
+  const creators = [
+    { creatorType: "author", lastName: "Grieves" },
+    { creatorType: "editor", lastName: "Dingel" },
+  ];
+  assert.deepEqual(creatorsOfType(creators, "author"), ["Grieves"]);
+  assert.deepEqual(creatorsOfType(creators, "editor"), ["Dingel"]);
+});
+
+test("creatorsOfType: returns an empty array — not undefined, not a throw — for a role with no matching creators", async () => {
+  const { creatorsOfType } = await freshImport({});
+  assert.deepEqual(creatorsOfType([{ creatorType: "author", lastName: "Grieves" }], "translator"), []);
+  assert.deepEqual(creatorsOfType([], "author"), []);
+  assert.deepEqual(creatorsOfType(undefined, "author"), []);
+});
+
+test("creatorsOfType: rejects a blank or non-string 'type' argument", async () => {
+  const { creatorsOfType } = await freshImport({});
+  assert.throws(() => creatorsOfType([], ""), /'type' must be a non-empty string/);
+  assert.throws(() => creatorsOfType([], "   "), /'type' must be a non-empty string/);
+  assert.throws(() => creatorsOfType([], undefined), /'type' must be a non-empty string/);
+  assert.throws(() => creatorsOfType([], 42), /'type' must be a non-empty string/);
+});
+
+// creatorFields — fixed-shape, CSV/postprocessing-friendly output. Every
+// known role is always present as a key; a role with no creators is "",
+// never absent, null, or undefined — so a downstream consumer (e.g. CSV
+// export) never has to check whether a column exists before reading it,
+// and never has to re-split a merged/delimited string to get names back
+// out per role.
+
+test("creatorFields: returns every standard role as a key, even when the item has none of that role", async () => {
+  const { creatorFields } = await freshImport({});
+  const fields = creatorFields([{ creatorType: "author", lastName: "Grieves" }]);
+  for (const role of ["author", "editor", "seriesEditor", "translator", "contributor", "bookAuthor", "reviewedAuthor"]) {
+    assert.ok(Object.prototype.hasOwnProperty.call(fields, role), `missing key: ${role}`);
+    assert.equal(typeof fields[role], "string", `${role} should be a string, not null/undefined/absent`);
+  }
+  assert.equal(fields.author, "Grieves");
+  assert.equal(fields.editor, "");
+  assert.equal(fields.translator, "");
+});
+
+test("creatorFields: joins multiple names within one role with '; ' as a single string, not a nested array", async () => {
+  const { creatorFields } = await freshImport({});
+  const fields = creatorFields([
+    { creatorType: "author", lastName: "Grieves" },
+    { creatorType: "author", lastName: "Vickers" },
+  ]);
+  assert.equal(fields.author, "Grieves; Vickers");
+  assert.equal(typeof fields.author, "string");
+  assert.ok(!Array.isArray(fields.author));
+});
+
+test("creatorFields: an item with no creators at all still returns the full fixed shape, every field empty", async () => {
+  const { creatorFields } = await freshImport({});
+  const fields = creatorFields([]);
+  assert.equal(fields.author, "");
+  assert.equal(fields.editor, "");
+  assert.equal(fields.seriesEditor, "");
+  assert.ok(Object.keys(fields).length >= 7, "all seven standard roles should be present as keys");
+});
+
+test("creatorFields: an unrecognized creatorType still gets its own key, appended after the standard roles — not dropped", async () => {
+  const { creatorFields } = await freshImport({});
+  const fields = creatorFields([{ creatorType: "castMember", lastName: "Someone" }]);
+  assert.equal(fields.castMember, "Someone");
+  assert.equal(fields.author, "", "standard roles remain present even when an extra role is added");
+});
+
+test("creatorFields: a mixed-role item (the ASVA55BZ shape) keeps authors and editors in separate fields", async () => {
+  const { creatorFields } = await freshImport({});
+  const fields = creatorFields([
+    { creatorType: "editor", firstName: "Edward", lastName: "Dingel" },
+    { creatorType: "editor", firstName: "Susanne", lastName: "Solberg" },
+  ]);
+  assert.equal(fields.author, "");
+  assert.equal(fields.editor, "Dingel, Edward; Solberg, Susanne");
+});
+
+// formatCreatorLines — human-readable rendering, one line per role that is
+// actually present. This is the direct fix for the ASVA55BZ bug: an
+// editor-only item now renders "Editors: ...", and never "Authors: ...".
+
+test("formatCreatorLines: a single-role list (authors only) renders one 'Authors:' line", async () => {
+  const { formatCreatorLines } = await freshImport({});
+  const lines = formatCreatorLines([
+    { creatorType: "author", firstName: "Michael", lastName: "Grieves" },
+    { creatorType: "author", firstName: "John", lastName: "Vickers" },
+  ]);
+  assert.deepEqual(lines, ["Authors: Grieves, Michael; Vickers, John"]);
+});
+
+test("formatCreatorLines: an editor-only list renders 'Editors:', never 'Authors:' — the direct ASVA55BZ regression test", async () => {
+  const { formatCreatorLines } = await freshImport({});
+  const lines = formatCreatorLines([
+    { creatorType: "editor", firstName: "Edward", lastName: "Dingel" },
+    { creatorType: "editor", firstName: "Susanne", lastName: "Solberg" },
+  ]);
+  assert.deepEqual(lines, ["Editors: Dingel, Edward; Solberg, Susanne"]);
+  assert.ok(!lines.some((l) => l.startsWith("Authors:")));
+});
+
+test("formatCreatorLines: mixed roles render one line per role, in canonical order (authors, editors, seriesEditors, translators, ...)", async () => {
+  const { formatCreatorLines } = await freshImport({});
+  const lines = formatCreatorLines([
+    { creatorType: "translator", lastName: "Translated" },
+    { creatorType: "author", lastName: "Wrote" },
+    { creatorType: "editor", lastName: "Edited" },
+  ]);
+  assert.deepEqual(lines, ["Authors: Wrote", "Editors: Edited", "Translators: Translated"]);
+});
+
+test("formatCreatorLines: a role absent from the input never produces an empty or blank line", async () => {
+  const { formatCreatorLines } = await freshImport({});
+  const lines = formatCreatorLines([{ creatorType: "author", lastName: "Grieves" }]);
+  assert.equal(lines.length, 1);
+  assert.ok(lines.every((l) => l.trim() !== "" && !l.endsWith(": ")));
+});
+
+test("formatCreatorLines: no creators at all renders an explicit '(none on record)', not silence or an empty array", async () => {
+  const { formatCreatorLines } = await freshImport({});
+  assert.deepEqual(formatCreatorLines(undefined), ["Authors: (none on record)"]);
+  assert.deepEqual(formatCreatorLines([]), ["Authors: (none on record)"]);
+});
+
+test("formatCreatorLines: an unrecognized creatorType still gets its own labeled line rather than being silently dropped", async () => {
+  const { formatCreatorLines } = await freshImport({});
+  const lines = formatCreatorLines([{ creatorType: "castMember", lastName: "Someone" }]);
+  assert.deepEqual(lines, ["castMember: Someone"]);
 });
 
 test("libraryTag renders nothing without _library, and a label with it", async () => {
@@ -248,6 +487,129 @@ test("formatItemMetadata includes key fields and library tag", async () => {
   assert.ok(text.includes("Grieves, Michael"));
   assert.ok(text.includes("https://example.com/paper"));
   assert.ok(text.includes("digital twin"));
+});
+
+test("formatItemMetadata: an editor-only item shows 'Editors:', never 'Authors:' — regression test for the live ASVA55BZ bug", async () => {
+  const { formatItemMetadata } = await freshImport({});
+  const item = {
+    key: "ASVA55BZ",
+    data: {
+      title: "Some Edited Volume",
+      itemType: "book",
+      date: "2022",
+      creators: [
+        { creatorType: "editor", firstName: "Edward", lastName: "Dingel" },
+        { creatorType: "editor", firstName: "Susanne", lastName: "Solberg" },
+      ],
+    },
+  };
+  const text = formatItemMetadata(item);
+  assert.ok(text.includes("Editors: Dingel, Edward; Solberg, Susanne"));
+  assert.ok(!/Authors:.*Dingel/.test(text), "editors must never appear on an Authors: line");
+});
+
+test("formatItemMetadata: mixed authors and editors both render, each under its own label", async () => {
+  const { formatItemMetadata } = await freshImport({});
+  const item = {
+    key: "MIXED01",
+    data: {
+      title: "A Book With Both Authors And An Editor",
+      itemType: "book",
+      date: "2020",
+      creators: [
+        { creatorType: "author", firstName: "Michael", lastName: "Grieves" },
+        { creatorType: "editor", firstName: "Edward", lastName: "Dingel" },
+      ],
+    },
+  };
+  const text = formatItemMetadata(item);
+  assert.ok(text.includes("Authors: Grieves, Michael"));
+  assert.ok(text.includes("Editors: Dingel, Edward"));
+});
+
+test("formatItemMetadata: an item with no creators at all still renders an explicit '(none on record)' line, not silence", async () => {
+  const { formatItemMetadata } = await freshImport({});
+  const item = {
+    key: "NOCREATORS",
+    data: { title: "Anonymous Report", itemType: "report", date: "2019", creators: [] },
+  };
+  const text = formatItemMetadata(item);
+  assert.ok(text.includes("Authors: (none on record)"));
+});
+
+// formatItemSummary — the second (compact, one-line-per-item) call site that
+// used to go through the same buggy formatCreators. Unlike formatItemMetadata,
+// this view is deliberately author-only (its own label is "**Authors**:"; it
+// has no "**Editors**:" line and isn't meant to grow one) — used to render
+// search-result listings via items.map(formatItemSummary).join(...). So the
+// fix here isn't "surface every role" like formatCreatorLines; it's
+// creatorsOfType(d.creators, "author") with the same explicit
+// "(none on record)" fallback, never a silent/empty Authors line.
+
+test("formatItemSummary: an author-only item lists them under '**Authors**:'", async () => {
+  const { formatItemSummary } = await freshImport({});
+  const item = {
+    key: "QRVTK22D",
+    data: {
+      title: "Digital Twin Manufacturing Excellence",
+      itemType: "journalArticle",
+      date: "2014",
+      creators: [
+        { creatorType: "author", firstName: "Michael", lastName: "Grieves" },
+        { creatorType: "author", firstName: "John", lastName: "Vickers" },
+      ],
+    },
+  };
+  const text = formatItemSummary(item);
+  assert.ok(text.includes("**Authors**: Grieves, Michael; Vickers, John"));
+});
+
+test("formatItemSummary: an editor-only item shows '**Authors**: (none on record)' — this compact view deliberately never surfaces editors", async () => {
+  const { formatItemSummary } = await freshImport({});
+  const item = {
+    key: "ASVA55BZ",
+    data: {
+      title: "Some Edited Volume",
+      itemType: "book",
+      date: "2022",
+      creators: [
+        { creatorType: "editor", firstName: "Edward", lastName: "Dingel" },
+        { creatorType: "editor", firstName: "Susanne", lastName: "Solberg" },
+      ],
+    },
+  };
+  const text = formatItemSummary(item);
+  assert.ok(text.includes("**Authors**: (none on record)"));
+  assert.ok(!text.includes("Dingel"), "editors must not leak onto the Authors line in the compact view");
+});
+
+test("formatItemSummary: a mixed authors+editors item lists only the authors on the '**Authors**:' line, silently dropping neither but showing neither editors", async () => {
+  const { formatItemSummary } = await freshImport({});
+  const item = {
+    key: "MIXED01",
+    data: {
+      title: "A Book With Both",
+      itemType: "book",
+      date: "2020",
+      creators: [
+        { creatorType: "author", firstName: "Michael", lastName: "Grieves" },
+        { creatorType: "editor", firstName: "Edward", lastName: "Dingel" },
+      ],
+    },
+  };
+  const text = formatItemSummary(item);
+  assert.ok(text.includes("**Authors**: Grieves, Michael"));
+  assert.ok(!text.includes("Dingel"));
+});
+
+test("formatItemSummary: no creators at all also renders '(none on record)', never silence or a blank Authors line", async () => {
+  const { formatItemSummary } = await freshImport({});
+  const item = {
+    key: "NOCREATORS",
+    data: { title: "Anonymous Report", itemType: "report", date: "2019", creators: [] },
+  };
+  const text = formatItemSummary(item);
+  assert.ok(text.includes("**Authors**: (none on record)"));
 });
 
 // ---------------------------------------------------------------------------
