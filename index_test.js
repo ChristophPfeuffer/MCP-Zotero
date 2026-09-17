@@ -46,6 +46,87 @@ test.afterEach(() => {
 });
 
 // ---------------------------------------------------------------------------
+// Module-load sanity check — deliberately placed first. Every test below
+// only fails "for real" if the module actually loaded; but a broken
+// `export { ... }` list (e.g. still naming a function that was renamed or
+// removed mid-edit — this happened for real: formatCreators was retired in
+// favor of creatorFields/formatCreatorLines/creatorsOfType, but the export
+// statement still named it) makes Node refuse to load the module AT ALL —
+// an ESM SyntaxError, before a single test body runs. When that happens,
+// every other test below fails identically and ambiguously ("Export 'X' is
+// not defined in module" x102), which is exactly how this regression first
+// showed up — and separately, the live MCP server refused to start under
+// Claude Desktop, because it loads index.js the same static way. This test
+// isolates that failure mode into one clear, first-to-run assertion that
+// names exactly what's missing, instead of relying on the reader to notice
+// a pattern across a hundred-plus near-identical failures.
+// ---------------------------------------------------------------------------
+
+test("module sanity: index.js loads without throwing, and exports the full expected public API as functions", async () => {
+  let mod;
+  try {
+    mod = await freshImport({});
+  } catch (err) {
+    assert.fail(
+      `index.js failed to load at all — most likely a broken 'export { ... }' list (e.g. it still names a ` +
+      `function that was renamed or removed). This is the SAME failure that stops the live MCP server from ` +
+      `starting under Claude Desktop, since it loads the module the same way. Underlying error: ${err.message}`
+    );
+    return;
+  }
+  const expectedFunctionExports = [
+    "buildApiError",
+    "normalizeType",
+    "isBlank",
+    "requireNonBlank",
+    "validateLibraryParams",
+    "resolveSearchLimit",
+    "resolveSearchTag",
+    "creatorDisplayName",
+    "extractCreatorsByType",
+    "creatorsOfType",
+    "creatorFields",
+    "formatCreatorLines",
+    "libraryTag",
+    "formatItemMetadata",
+    "formatItemSummary",
+    "getAccessibleLibraries",
+    "fetchAcrossLibraries",
+    "searchAcrossLibraries",
+    "resolveFullText",
+    "formatFullTextResult",
+    "indexingStatusLine",
+    "classifyIndexCompleteness",
+    "fetchIndexableAttachments",
+    "resolveTargetLibraries",
+    "auditOneLibrary",
+    "auditIndexCoverage",
+    "formatCoverageReport",
+    "coverageNotCheckedReminder",
+    "findItemsWithoutAttachmentsInLibrary",
+    "findItemsWithoutAttachments",
+    "filterUnindexed",
+    "filterPartiallyIndexed",
+    "auditLibraryCompleteness",
+    "formatCompletenessReport",
+  ];
+  for (const name of expectedFunctionExports) {
+    assert.equal(
+      typeof mod[name],
+      "function",
+      `expected '${name}' to be exported as a function, got ${typeof mod[name]} — check that the export ` +
+      `{ ... } list and the function's own definition are still in sync`
+    );
+  }
+  assert.equal(typeof mod.server, "object", "expected 'server' to be exported as an object");
+  assert.ok(
+    !("formatCreators" in mod),
+    "formatCreators was retired in favor of creatorFields/formatCreatorLines/creatorsOfType and should no " +
+    "longer be exported at all — a leftover export here means the old function wasn't fully removed"
+  );
+});
+
+// ---------------------------------------------------------------------------
 // buildApiError — security fix (key redaction) + debuggability (status
 // meaning, Zotero's own message)
 // ---------------------------------------------------------------------------
