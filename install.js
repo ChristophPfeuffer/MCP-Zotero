@@ -30,6 +30,20 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const INDEX_JS = join(HERE, "index.js");
 const SERVER_NAME = "zotero";
 
+// On Windows, npm is installed as npm.cmd (a shell shim), not an .exe.
+// Since CVE-2024-27980, Node refuses to spawn ANY .cmd/.bat file — whether
+// named "npm" or explicitly "npm.cmd" — without shell: true, specifically
+// to block .cmd argument-injection attacks; without shell: true you get
+// ENOENT (plain "npm") or EINVAL (explicit "npm.cmd") depending on how you
+// spell it, same root cause either way.
+// (https://github.com/nodejs/node/issues/59210,
+// https://nodejs.org/en/blog/vulnerability/april-2024-security-releases-2)
+// shell: true is safe here specifically because every arg passed to it
+// below is a static string this script controls ("install", "--no-fund",
+// "--no-audit", "test") — never user input.
+const NPM_CMD = "npm";
+const SPAWN_OPTS = { cwd: HERE, stdio: "inherit", shell: true };
+
 // --- output styling -----------------------------------------------------
 // Three distinct visual registers, so debug noise never blends into
 // something that needs the user's attention:
@@ -165,12 +179,14 @@ async function main() {
     debug(process.env.SKIP_DEPS === "1" ? "SKIP_DEPS=1 — skipping install/test" : "Already installed — skipping install/test (FORCE_DEPS=1 to redo)");
   } else {
     section("2/5 — Installing dependencies");
-    const install = spawnSync("npm", ["install", "--no-fund", "--no-audit"], { cwd: HERE, stdio: "inherit" });
+    const install = spawnSync(NPM_CMD, ["install", "--no-fund", "--no-audit"], SPAWN_OPTS);
+    if (install.error) fail(`Couldn't run ${NPM_CMD} (${install.error.message}). Is npm on PATH?`);
     if (install.status !== 0) fail("npm install failed — see output above.");
     ok("Dependencies installed.");
 
     section("3/5 — Running tests");
-    const testRun = spawnSync("npm", ["test"], { cwd: HERE, stdio: "inherit" });
+    const testRun = spawnSync(NPM_CMD, ["test"], SPAWN_OPTS);
+    if (testRun.error) fail(`Couldn't run ${NPM_CMD} (${testRun.error.message}). Is npm on PATH?`);
     if (testRun.status !== 0) fail("Tests failed — fix first, then re-run.");
     ok("All tests passed.");
   }
