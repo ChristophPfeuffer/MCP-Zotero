@@ -20,6 +20,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { pathToFileURL } from "node:url";
+import assert from "node:assert/strict";
 
 const API_KEY = process.env.ZOTERO_API_KEY || "";
 const USE_LOCAL = (process.env.ZOTERO_LOCAL || "false").toLowerCase() === "true";
@@ -806,14 +807,130 @@ const libraryParams = {
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
-function formatCreators(creators) {
-  if (!creators || creators.length === 0) return "No authors";
-  return creators
-    .map((c) => {
-      if (c.name) return c.name;
-      return [c.lastName, c.firstName].filter(Boolean).join(", ");
-    })
-    .join("; ");
+// ---------------------------------------------------------------------------
+// Creator handling
+//
+// Two different failure modes, handled two different ways:
+//   - a caller in THIS file passes a bad argument (wrong type, typo'd role
+//     name) — that's a bug in our own code, so it throws immediately with a
+//     specific message. It should never reach a user.
+//   - Zotero's data itself is malformed or incomplete (a creator with no
+//     name fields, a missing creatorType) — that's not a bug we can fix by
+//     crashing, so it's absorbed into an explicit, visible placeholder and
+//     the response still comes back. One bad record must not take out an
+//     entire metadata lookup.
+// ---------------------------------------------------------------------------
+
+const CREATOR_ROLE_ORDER = [
+  "author", "editor", "seriesEditor", "translator", "contributor",
+  "bookAuthor", "reviewedAuthor",
+];
+
+const CREATOR_ROLE_LABELS = {
+  author: "Authors", editor: "Editors", seriesEditor: "Series Editors",
+  translator: "Translators", contributor: "Contributors",
+  bookAuthor: "Book Authors", reviewedAuthor: "Reviewed Authors",
+  unknown: "Unspecified Role",
+};
+
+function assertCreatorsArg(creators, fnName) {
+  if (creators != null && !Array.isArray(creators)) {
+    throw new TypeError(
+      `${fnName}: 'creators' must be an array, null, or undefined — got ${typeof creators}`
+    );
+  }
+}
+
+/**
+ * @returns {string} Always non-empty. A creator with no name field at all
+ *   returns the literal "(unnamed creator)" — never "", which would vanish
+ *   silently inside a "; "-joined list and understate the creator count.
+ */
+function creatorDisplayName(c) {
+  if (!c || typeof c !== "object") return "(unnamed creator)";
+  if (c.name) return c.name;
+  const parts = [c.lastName, c.firstName].filter(Boolean);
+  return parts.length > 0 ? parts.join(", ") : "(unnamed creator)";
+}
+
+/**
+ * Group raw Zotero creators by their creatorType.
+ * @param {Array<object>|null|undefined} creators
+ * @returns {Map<string,string[]>} Never null. A creator with a missing or
+ *   non-string creatorType is filed under "unknown" — never silently
+ *   folded into "author", which is exactly how the original bug
+ *   misattributed editors.
+ * @throws {TypeError} if creators is provided but isn't an array.
+ */
+function extractCreatorsByType(creators) {
+  assertCreatorsArg(creators, "extractCreatorsByType");
+  const byType = new Map();
+  let counted = 0;
+  for (const c of creators || []) {
+    const type =
+      typeof c?.creatorType === "string" && c.creatorType.trim() !== ""
+        ? c.creatorType
+        : "unknown";
+    if (!byType.has(type)) byType.set(type, []);
+    byType.get(type).push(creatorDisplayName(c));
+    counted++;
+  }
+  // Internal self-check, not a data check: every input creator must land in
+  // exactly one bucket. If this ever fires, the grouping loop above was
+  // edited incorrectly — throw loudly rather than silently returning a
+  // count that doesn't match the input.
+  const total = [...byType.values()].reduce((n, arr) => n + arr.length, 0);
+  assert.strictEqual(
+    total, counted,
+    `extractCreatorsByType: internal error — grouped ${total} names from ${counted} input creators`
+  );
+  return byType;
+}
+
+/**
+ * Targeted lookup: one role's names, nothing else computed.
+ * @returns {string[]} Always an array; empty (never undefined) if the role
+ *   isn't present.
+ * @throws {TypeError} if `type` is missing or empty — always a caller bug
+ *   (a hardcoded typo), never something Zotero's data could cause.
+ */
+function creatorsOfType(creators, type) {
+  if (typeof type !== "string" || type.trim() === "") {
+    throw new TypeError(`creatorsOfType: 'type' must be a non-empty string, got ${JSON.stringify(type)}`);
+  }
+  return extractCreatorsByType(creators).get(type) || [];
+}
+
+/**
+ * Full structured retrieval — every known role as its own field, plus any
+ * role present in the data but not in CREATOR_ROLE_ORDER, appended at the
+ * end so nothing is ever silently dropped.
+ * @returns {Object<string,string>} Every key present with a value: the
+ *   "; "-joined names, or the empty string "" if that role has none. Never
+ *   an absent key. Safe to map straight into fixed CSV columns — no
+ *   delimiter to re-split, no conditional presence to check for.
+ */
+function creatorFields(creators) {
+  const byType = extractCreatorsByType(creators);
+  const extraRoles = [...byType.keys()].filter((t) => !CREATOR_ROLE_ORDER.includes(t));
+  const fields = {};
+  for (const role of [...CREATOR_ROLE_ORDER, ...extraRoles]) {
+    fields[role] = (byType.get(role) || []).join("; ");
+  }
+  return fields;
+}
+
+/**
+ * @returns {string[]} One already-labelled line per role that has at least
+ *   one creator. Never empty: an item with no creators returns
+ *   ["Authors: (none on record)"], so callers never need a length check
+ *   before iterating.
+ */
+function formatCreatorLines(creators) {
+  const lines = Object.entries(creatorFields(creators))
+    .filter(([, value]) => value !== "")
+    .map(([role, value]) => `${CREATOR_ROLE_LABELS[role] || role}: ${value}`);
+  return lines.length > 0 ? lines : ["Authors: (none on record)"];
 }
 
 function libraryTag(item) {
@@ -829,7 +946,8 @@ function formatItemSummary(item) {
   lines.push(
     `**Type**: ${d.itemType} | **Date**: ${d.date || ""} | **Key**: \`${item.key}\`${libraryTag(item)}`
   );
-  lines.push(`**Authors**: ${formatCreators(d.creators)}`);
+  const authorNames = creatorsOfType(d.creators, "author");
+  lines.push(`**Authors**: ${authorNames.length > 0 ? authorNames.join("; ") : "(none on record)"}`);
   if (d.publicationTitle) lines.push(`**Source**: ${d.publicationTitle}`);
   if (d.abstractNote) {
     lines.push(`\n${d.abstractNote.slice(0, 300)}${d.abstractNote.length > 300 ? "..." : ""}`);
@@ -846,9 +964,7 @@ function formatItemMetadata(item) {
   lines.push(`Item Key: \`${item.key}\`${libraryTag(item)}`);
   lines.push(`Type: ${d.itemType}`);
   lines.push(`Date: ${d.date || "No date"}`);
-  if (d.creators && d.creators.length > 0) {
-    lines.push(`Authors: ${formatCreators(d.creators)}`);
-  }
+  for (const line of formatCreatorLines(d.creators)) lines.push(line);
   if (d.publicationTitle) lines.push(`Source: ${d.publicationTitle}`);
   if (d.abstractNote) lines.push(`\nAbstract: ${d.abstractNote}`);
 
