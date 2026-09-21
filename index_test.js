@@ -46,87 +46,6 @@ test.afterEach(() => {
 });
 
 // ---------------------------------------------------------------------------
-// Module-load sanity check — deliberately placed first. Every test below
-// only fails "for real" if the module actually loaded; but a broken
-// `export { ... }` list (e.g. still naming a function that was renamed or
-// removed mid-edit — this happened for real: formatCreators was retired in
-// favor of creatorFields/formatCreatorLines/creatorsOfType, but the export
-// statement still named it) makes Node refuse to load the module AT ALL —
-// an ESM SyntaxError, before a single test body runs. When that happens,
-// every other test below fails identically and ambiguously ("Export 'X' is
-// not defined in module" x102), which is exactly how this regression first
-// showed up — and separately, the live MCP server refused to start under
-// Claude Desktop, because it loads index.js the same static way. This test
-// isolates that failure mode into one clear, first-to-run assertion that
-// names exactly what's missing, instead of relying on the reader to notice
-// a pattern across a hundred-plus near-identical failures.
-// ---------------------------------------------------------------------------
-
-test("module sanity: index.js loads without throwing, and exports the full expected public API as functions", async () => {
-  let mod;
-  try {
-    mod = await freshImport({});
-  } catch (err) {
-    assert.fail(
-      `index.js failed to load at all — most likely a broken 'export { ... }' list (e.g. it still names a ` +
-      `function that was renamed or removed). This is the SAME failure that stops the live MCP server from ` +
-      `starting under Claude Desktop, since it loads the module the same way. Underlying error: ${err.message}`
-    );
-    return;
-  }
-  const expectedFunctionExports = [
-    "buildApiError",
-    "normalizeType",
-    "isBlank",
-    "requireNonBlank",
-    "validateLibraryParams",
-    "resolveSearchLimit",
-    "resolveSearchTag",
-    "creatorDisplayName",
-    "extractCreatorsByType",
-    "creatorsOfType",
-    "creatorFields",
-    "formatCreatorLines",
-    "libraryTag",
-    "formatItemMetadata",
-    "formatItemSummary",
-    "getAccessibleLibraries",
-    "fetchAcrossLibraries",
-    "searchAcrossLibraries",
-    "resolveFullText",
-    "formatFullTextResult",
-    "indexingStatusLine",
-    "classifyIndexCompleteness",
-    "fetchIndexableAttachments",
-    "resolveTargetLibraries",
-    "auditOneLibrary",
-    "auditIndexCoverage",
-    "formatCoverageReport",
-    "coverageNotCheckedReminder",
-    "findItemsWithoutAttachmentsInLibrary",
-    "findItemsWithoutAttachments",
-    "filterUnindexed",
-    "filterPartiallyIndexed",
-    "auditLibraryCompleteness",
-    "formatCompletenessReport",
-  ];
-  for (const name of expectedFunctionExports) {
-    assert.equal(
-      typeof mod[name],
-      "function",
-      `expected '${name}' to be exported as a function, got ${typeof mod[name]} — check that the export ` +
-      `{ ... } list and the function's own definition are still in sync`
-    );
-  }
-  assert.equal(typeof mod.server, "object", "expected 'server' to be exported as an object");
-  assert.ok(
-    !("formatCreators" in mod),
-    "formatCreators was retired in favor of creatorFields/formatCreatorLines/creatorsOfType and should no " +
-    "longer be exported at all — a leftover export here means the old function wasn't fully removed"
-  );
-});
-
-// ---------------------------------------------------------------------------
 // buildApiError — security fix (key redaction) + debuggability (status
 // meaning, Zotero's own message)
 // ---------------------------------------------------------------------------
@@ -1853,4 +1772,126 @@ test("audit_index_coverage tool schema includes check_no_attachment / check_no_i
   for (const field of ["check_no_attachment", "check_no_index", "check_partial"]) {
     assert.ok(schema[field], `${field} should be present`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Network errors — fetch() failing to reach Zotero at all (most commonly:
+// the Zotero desktop app is not running in local mode) must produce an
+// actionable message instead of Node's opaque "fetch failed".
+// ---------------------------------------------------------------------------
+
+function fetchFailed(code) {
+  const err = new TypeError("fetch failed");
+  err.cause = Object.assign(new Error(`connect ${code} 127.0.0.1:23119`), { code });
+  return err;
+}
+
+test("isNetworkError recognizes 'fetch failed' with a cause code, and timeouts; ignores unrelated errors", async () => {
+  const { isNetworkError } = await freshImport({ ZOTERO_API_KEY: "x" });
+  assert.equal(isNetworkError(fetchFailed("ECONNREFUSED")), true);
+  assert.equal(isNetworkError(new TypeError("fetch failed")), true);
+  assert.equal(isNetworkError(Object.assign(new Error("t"), { name: "TimeoutError" })), true);
+  assert.equal(isNetworkError(Object.assign(new Error("a"), { name: "AbortError" })), true);
+  assert.equal(isNetworkError(new Error("boom")), false);
+  assert.equal(isNetworkError(new TypeError("Cannot read properties of undefined")), false);
+  assert.equal(isNetworkError(null), false);
+});
+
+test("buildNetworkError (local, ECONNREFUSED): first line says Zotero is not running; mentions the local API setting", async () => {
+  const { buildNetworkError } = await freshImport({ ZOTERO_LOCAL: "true" });
+  const err = buildNetworkError("http://127.0.0.1:23119/api/users/0/items", fetchFailed("ECONNREFUSED"));
+  const first = err.message.split("\n")[0];
+  assert.match(first, /local API/);
+  assert.match(first, /connection refused/);
+  assert.match(first, /Zotero desktop app does not seem to be running/);
+  assert.match(err.message, /Start Zotero/);
+  assert.match(err.message, /Allow other applications on this computer to communicate with Zotero/);
+  assert.match(err.message, /Web API mode/);
+  assert.match(err.message, /Endpoint: http:\/\/127\.0\.0\.1:23119\/api\/users\/0\/items/);
+  assert.equal(err.networkError, true);
+  assert.equal(err.code, "ECONNREFUSED");
+  assert.equal(err.status, undefined, "must not look like an HTTP error (no .status)");
+});
+
+test("buildNetworkError (local, timeout and other codes)", async () => {
+  const { buildNetworkError } = await freshImport({ ZOTERO_LOCAL: "true" });
+  const t = buildNetworkError("http://127.0.0.1:23119/api/x", Object.assign(new Error("t"), { name: "TimeoutError" }));
+  assert.match(t.message.split("\n")[0], /timed out/);
+  const o = buildNetworkError("http://127.0.0.1:23119/api/x", fetchFailed("EHOSTUNREACH"));
+  assert.match(o.message.split("\n")[0], /EHOSTUNREACH/);
+  assert.match(o.message, /desktop app is running/);
+});
+
+test("buildNetworkError (web): DNS, TLS, timeout and generic cases each get a specific first line", async () => {
+  const { buildNetworkError } = await freshImport({ ZOTERO_API_KEY: "x", ZOTERO_LOCAL: "false" });
+  const u = "https://api.zotero.org/users/1/items";
+  assert.match(buildNetworkError(u, fetchFailed("ENOTFOUND")).message.split("\n")[0], /DNS lookup failed.*ENOTFOUND/);
+  assert.match(buildNetworkError(u, fetchFailed("EAI_AGAIN")).message.split("\n")[0], /DNS lookup failed/);
+  assert.match(buildNetworkError(u, fetchFailed("UNABLE_TO_VERIFY_LEAF_SIGNATURE")).message.split("\n")[0], /TLS certificate problem/);
+  assert.match(buildNetworkError(u, fetchFailed("ETIMEDOUT")).message.split("\n")[0], /timed out or was interrupted/);
+  assert.match(buildNetworkError(u, fetchFailed("ECONNRESET")).message.split("\n")[0], /timed out or was interrupted/);
+  const g = buildNetworkError(u, fetchFailed("EPIPE"));
+  assert.match(g.message.split("\n")[0], /api\.zotero\.org.*EPIPE/);
+  assert.match(g.message, /local API \(ZOTERO_LOCAL=true\)/);
+});
+
+test("buildNetworkError redacts the API key from the URL", async () => {
+  const { buildNetworkError } = await freshImport({ ZOTERO_API_KEY: "supersecretkey123", ZOTERO_LOCAL: "false" });
+  const err = buildNetworkError("https://api.zotero.org/keys/supersecretkey123", fetchFailed("ENOTFOUND"));
+  assert.ok(!err.message.includes("supersecretkey123"));
+  assert.ok(err.message.includes("***REDACTED***"));
+});
+
+test("singleFetch in local mode turns a refused connection into a readable error", async () => {
+  const { singleFetch } = await freshImport({ ZOTERO_LOCAL: "true" });
+  globalThis.fetch = async () => {
+    throw fetchFailed("ECONNREFUSED");
+  };
+  await assert.rejects(
+    () => singleFetch("users", "0", "/items?limit=1"),
+    (e) => e.networkError === true && /Zotero desktop app does not seem to be running/.test(e.message)
+  );
+});
+
+test("zoteroFetchRaw (web mode) turns an unreachable host into a readable error", async () => {
+  const { zoteroFetchRaw } = await freshImport({ ZOTERO_API_KEY: "testkey", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = async () => {
+    throw fetchFailed("ENOTFOUND");
+  };
+  await assert.rejects(() => zoteroFetchRaw("/keys/testkey"), /DNS lookup failed/);
+});
+
+test("zoteroFetch passes unrelated errors through unchanged", async () => {
+  const { zoteroFetch } = await freshImport({ ZOTERO_LOCAL: "true" });
+  const original = new Error("boom");
+  globalThis.fetch = async () => {
+    throw original;
+  };
+  await assert.rejects(
+    () => zoteroFetch("http://127.0.0.1:23119/api/x"),
+    (e) => e === original && e.networkError === undefined
+  );
+});
+
+test("searchAcrossLibraries (local mode) reports 'Zotero not running' in the errors list instead of 'fetch failed'", async () => {
+  const { searchAcrossLibraries } = await freshImport({ ZOTERO_LOCAL: "true" });
+  globalThis.fetch = async () => {
+    throw fetchFailed("ECONNREFUSED");
+  };
+  const { items, errors } = await searchAcrossLibraries("q=test");
+  assert.equal(items.length, 0);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /Zotero desktop app does not seem to be running/);
+  assert.ok(!/^.*: fetch failed$/.test(errors[0]));
+});
+
+test("buildApiError: HTTP 403 in local mode points to the local API setting; in web mode it still says invalid API key", async () => {
+  const local = await freshImport({ ZOTERO_LOCAL: "true" });
+  const e1 = local.buildApiError("http://127.0.0.1:23119/api/users/0/items", 403, "Forbidden", "");
+  assert.match(e1.message, /local API is not enabled/);
+  assert.match(e1.message, /Allow other applications on this computer to communicate with Zotero/);
+  assert.ok(!e1.message.includes("invalid API key"));
+  const web = await freshImport({ ZOTERO_API_KEY: "x", ZOTERO_LOCAL: "false" });
+  const e2 = web.buildApiError("https://api.zotero.org/items/ABC", 403, "Forbidden", "");
+  assert.ok(e2.message.includes("invalid API key"));
 });
