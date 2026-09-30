@@ -1,2 +1,72 @@
 # MCP-Zotero
 Zotero MCP Server
+
+## Filtering by date added / added by
+
+Zotero's API cannot filter on `dateAdded` or on who added an item server-side
+(it only offers `sort=dateAdded` / `sort=addedBy`; `since` is a library version,
+not a date). This server therefore filters client-side.
+
+- **`list_items_by_added`** — lists items newest-added first, no text query needed.
+  Parameters: `added_after`, `added_before`, `added_by`, `item_type`,
+  `top_level_only` (default `true`), `limit` (default 25 per library), plus
+  `library_id` / `library_type`. It stops paging as soon as it passes
+  `added_after`, so "added since last week" costs one or two requests.
+- **`search_items`** accepts the same `added_after` / `added_before` / `added_by`
+  and applies them to the text matches (requested newest-added first).
+- Search results and `item_metadata` show `Added: <dateAdded> by <user>`.
+
+Semantics:
+
+- Dates are ISO 8601. `YYYY-MM-DD` is interpreted in UTC and is inclusive:
+  start of day for `added_after`, end of day for `added_before`.
+- `added_by` is an exact, case-insensitive match on username, display name or
+  numeric user ID, taken from `meta.createdByUser`. Items in My Library carry no
+  such field and count as added by the API key's owner (Web API mode only).
+
+Guards (each turns a silent wrong answer into a visible warning):
+
+- invalid dates or `added_after` > `added_before` → error naming the parameter
+- items without a parseable `dateAdded` → counted and reported
+- no "added by" information returned for a library (e.g. the local API not
+  exposing it) → the report states the user filter could not be applied,
+  instead of showing an empty result
+- response not in `dateAdded` order → early stop disabled, full scan, noted
+- a library that fails to load → listed under errors; `limit` reached → noted
+
+## Annotations (`get_annotations`)
+
+The Web API returns at most 100 objects per request. One number decides how
+many annotations a call fetches:
+
+- **Zotero's total** — a count request (`itemType=annotation&limit=1`) reads
+  the `Total-Results` header; exactly that many are fetched.
+- **`max_annotations`** (default 500) — used only when there is no usable
+  header, as a safety cap. If the cap is reached with more likely remaining,
+  the status asks whether to continue, with one call:
+  `get_annotations(start=<offset>, max_annotations=<n>)` — omit `max_annotations`
+  for 500 more.
+
+Each annotation shows, when Zotero has the value:
+
+- `Page` — the printed page label (journal pagination, e.g. `345` or `iv`)
+- `Position` — the physical page in the PDF file, counted from 0
+  (`annotationPosition.pageIndex`); left out if missing or unparseable
+
+Checks on every page and on the count:
+
+- empty page → stop (with a count: reported as a mismatch)
+- page with items but no annotation → stop: the `itemType=annotation` filter
+  was not applied, so paging on would only fetch other child items
+- non-annotation children mixed into a page → skipped and counted
+- count request's sample item is not an annotation → the header is not
+  trusted as an annotation count
+- missing or non-numeric `Total-Results` → always named in the status block
+
+`get_children` keeps its single request of up to 100 children.
+
+## Tests
+
+```
+node --test
+```

@@ -109,6 +109,25 @@ test("module sanity: index.js loads without throwing, and exports the full expec
     "filterPartiallyIndexed",
     "auditLibraryCompleteness",
     "formatCompletenessReport",
+    "getKeyOwner",
+    "parseTotalResults",
+    "fetchAllAnnotations",
+    "annotationFetchStatus",
+    "annotationPositionIndex",
+    "formatAnnotation",
+    "parseDateBound",
+    "resolveAddedFilter",
+    "itemAddedMs",
+    "resolveAddedBy",
+    "addedByMatches",
+    "formatAddedBy",
+    "filterItemsByAdded",
+    "addedFilterWarnings",
+    "listItemsByAddedInLibrary",
+    "listItemsByAdded",
+    "anyLibraryHitLimit",
+    "describeAddedFilter",
+    "formatListByAddedReport",
   ];
   for (const name of expectedFunctionExports) {
     assert.equal(
@@ -119,6 +138,7 @@ test("module sanity: index.js loads without throwing, and exports the full expec
     );
   }
   assert.equal(typeof mod.server, "object", "expected 'server' to be exported as an object");
+  assert.equal(typeof mod.toolSchemas, "object", "expected 'toolSchemas' to be exported as an object");
   assert.ok(
     !("formatCreators" in mod),
     "formatCreators was retired in favor of creatorFields/formatCreatorLines/creatorsOfType and should no " +
@@ -1064,73 +1084,81 @@ test("indexingStatusLine: prefers page fields over char fields when (implausibly
 });
 
 // ---------------------------------------------------------------------------
-// Schema-level validation — exercises the ACTUAL registered Zod inputSchema
-// objects (via the exported `server`), not just the JS-level helper
-// functions above. This is what the real MCP SDK runs before a tool handler
-// is ever invoked, so it's the layer that should catch wrong JS *types*
-// (e.g. a number where a string was expected) — the JS-level helpers above
-// exist for *semantic* checks (blank, cross-field pairing) that a flat,
-// single-field Zod schema can't express on its own.
+// Schema-level validation — exercises the ACTUAL Zod inputSchema objects the
+// server hands to the MCP SDK (exported as `toolSchemas` by index.js), not
+// just the JS-level helper functions above. This is what the SDK runs before
+// a tool handler is ever invoked, so it's the layer that should catch wrong
+// JS *types* (e.g. a number where a string was expected) — the JS-level
+// helpers above exist for *semantic* checks (blank, cross-field pairing)
+// that a flat, single-field Zod schema can't express on its own.
 //
-// Caveat: this sandbox has no network access, so these run against a local
-// stub of Zod's chainable API (trim/min/int/positive/optional/parse) rather
-// than the real npm package. The stub mirrors documented Zod semantics for
-// exactly the methods used here; it is not a substitute for running
-// `npm test` against the real dependency after deploying.
+// Read through toolSchema() below — our own export, not the SDK's private
+// `_registeredTools` field. That the SDK really registered each tool with
+// these fields is checked separately, via the public MCP client (listTools).
 // ---------------------------------------------------------------------------
 
+function toolSchema(mod, name) {
+  const schema = mod.toolSchemas && mod.toolSchemas[name];
+  if (!schema) {
+    throw new Error(
+      `No input schema for tool '${name}' in toolSchemas — was it registered via defineTool() in index.js?`
+    );
+  }
+  return schema;
+}
+
 test("search_items schema: query rejects empty and whitespace-only strings", async () => {
-  const { server } = await freshImport({});
-  const querySchema = server.tools["search_items"].config.inputSchema.query;
+  const mod = await freshImport({});
+  const querySchema = toolSchema(mod, "search_items").query;
   assert.throws(() => querySchema.parse(""));
   assert.throws(() => querySchema.parse("   "));
 });
 
 test("search_items schema: query trims valid input", async () => {
-  const { server } = await freshImport({});
-  const querySchema = server.tools["search_items"].config.inputSchema.query;
+  const mod = await freshImport({});
+  const querySchema = toolSchema(mod, "search_items").query;
   assert.equal(querySchema.parse("  Digital Twin  "), "Digital Twin");
 });
 
 test("search_items schema: query rejects a non-string type (e.g. a number)", async () => {
-  const { server } = await freshImport({});
-  const querySchema = server.tools["search_items"].config.inputSchema.query;
+  const mod = await freshImport({});
+  const querySchema = toolSchema(mod, "search_items").query;
   assert.throws(() => querySchema.parse(123), /Expected string/);
 });
 
 test("search_items schema: limit rejects 0, negative, and non-integer values", async () => {
-  const { server } = await freshImport({});
-  const limitSchema = server.tools["search_items"].config.inputSchema.limit;
+  const mod = await freshImport({});
+  const limitSchema = toolSchema(mod, "search_items").limit;
   assert.throws(() => limitSchema.parse(0));
   assert.throws(() => limitSchema.parse(-5));
   assert.throws(() => limitSchema.parse(2.5));
 });
 
 test("search_items schema: limit accepts a valid positive integer, and is optional", async () => {
-  const { server } = await freshImport({});
-  const limitSchema = server.tools["search_items"].config.inputSchema.limit;
+  const mod = await freshImport({});
+  const limitSchema = toolSchema(mod, "search_items").limit;
   assert.equal(limitSchema.parse(5), 5);
   assert.equal(limitSchema.parse(undefined), undefined);
 });
 
 test("search_items schema: limit rejects a non-number type (e.g. a numeric string)", async () => {
-  const { server } = await freshImport({});
-  const limitSchema = server.tools["search_items"].config.inputSchema.limit;
+  const mod = await freshImport({});
+  const limitSchema = toolSchema(mod, "search_items").limit;
   assert.throws(() => limitSchema.parse("5"), /Expected number/);
 });
 
 test("search_items schema: tag trims but stays optional (blank tag is a schema-valid, app-level 'no filter' case)", async () => {
-  const { server } = await freshImport({});
-  const tagSchema = server.tools["search_items"].config.inputSchema.tag;
+  const mod = await freshImport({});
+  const tagSchema = toolSchema(mod, "search_items").tag;
   assert.equal(tagSchema.parse(undefined), undefined);
   assert.equal(tagSchema.parse("  digital twin  "), "digital twin");
   assert.equal(tagSchema.parse("   "), ""); // schema-valid; resolveSearchTag() turns this into "no filter"
 });
 
 test("item_metadata / item_fulltext / get_children schema: item_key rejects blank, trims valid input", async () => {
-  const { server } = await freshImport({});
+  const mod = await freshImport({});
   for (const tool of ["item_metadata", "item_fulltext", "get_children"]) {
-    const schema = server.tools[tool].config.inputSchema.item_key;
+    const schema = toolSchema(mod, tool).item_key;
     assert.throws(() => schema.parse(""), `${tool}.item_key should reject ""`);
     assert.throws(() => schema.parse("   "), `${tool}.item_key should reject whitespace-only`);
     assert.equal(schema.parse("  QRVTK22D  "), "QRVTK22D", `${tool}.item_key should trim valid input`);
@@ -1138,8 +1166,8 @@ test("item_metadata / item_fulltext / get_children schema: item_key rejects blan
 });
 
 test("get_annotations schema: attachment_key rejects blank, trims valid input", async () => {
-  const { server } = await freshImport({});
-  const schema = server.tools["get_annotations"].config.inputSchema.attachment_key;
+  const mod = await freshImport({});
+  const schema = toolSchema(mod, "get_annotations").attachment_key;
   assert.throws(() => schema.parse(""));
   assert.throws(() => schema.parse("   "));
   assert.equal(schema.parse("  725KSLRB  "), "725KSLRB");
@@ -1575,23 +1603,23 @@ test("coverageNotCheckedReminder: only fires for qmode 'everything'", async () =
 });
 
 test("search_items schema: stop_at_first_partial is an optional boolean", async () => {
-  const { server } = await freshImport({});
-  const schema = server.tools["search_items"].config.inputSchema.stop_at_first_partial;
+  const mod = await freshImport({});
+  const schema = toolSchema(mod, "search_items").stop_at_first_partial;
   assert.equal(schema.parse(true), true);
   assert.equal(schema.parse(false), false);
   assert.equal(schema.parse(undefined), undefined);
 });
 
 test("audit_index_coverage tool schema includes stop_at_first_partial", async () => {
-  const { server } = await freshImport({});
-  const schema = server.tools["audit_index_coverage"].config.inputSchema.stop_at_first_partial;
+  const mod = await freshImport({});
+  const schema = toolSchema(mod, "audit_index_coverage").stop_at_first_partial;
   assert.ok(schema);
   assert.equal(schema.parse(false), false);
 });
 
 test("search_items schema: check_library_coverage is an optional boolean", async () => {
-  const { server } = await freshImport({});
-  const schema = server.tools["search_items"].config.inputSchema.check_library_coverage;
+  const mod = await freshImport({});
+  const schema = toolSchema(mod, "search_items").check_library_coverage;
   assert.equal(schema.parse(true), true);
   assert.equal(schema.parse(false), false);
   assert.equal(schema.parse(undefined), undefined);
@@ -1599,11 +1627,10 @@ test("search_items schema: check_library_coverage is an optional boolean", async
 });
 
 test("audit_index_coverage tool is registered with library scoping params", async () => {
-  const { server } = await freshImport({});
-  const tool = server.tools["audit_index_coverage"];
-  assert.ok(tool, "audit_index_coverage should be registered");
-  assert.ok(tool.config.inputSchema.library_type);
-  assert.ok(tool.config.inputSchema.library_id);
+  const mod = await freshImport({});
+  const schema = toolSchema(mod, "audit_index_coverage");
+  assert.ok(schema.library_type);
+  assert.ok(schema.library_id);
 });
 
 // ---------------------------------------------------------------------------
@@ -1838,8 +1865,8 @@ test("formatCompletenessReport: check_no_index/check_partial act as display filt
 });
 
 test("search_items schema: check_no_attachment / check_no_index / check_partial are optional booleans", async () => {
-  const { server } = await freshImport({});
-  const schema = server.tools["search_items"].config.inputSchema;
+  const mod = await freshImport({});
+  const schema = toolSchema(mod, "search_items");
   for (const field of ["check_no_attachment", "check_no_index", "check_partial"]) {
     assert.equal(schema[field].parse(true), true);
     assert.equal(schema[field].parse(false), false);
@@ -1848,9 +1875,495 @@ test("search_items schema: check_no_attachment / check_no_index / check_partial 
 });
 
 test("audit_index_coverage tool schema includes check_no_attachment / check_no_index / check_partial", async () => {
-  const { server } = await freshImport({});
-  const schema = server.tools["audit_index_coverage"].config.inputSchema;
+  const mod = await freshImport({});
+  const schema = toolSchema(mod, "audit_index_coverage");
   for (const field of ["check_no_attachment", "check_no_index", "check_partial"]) {
     assert.ok(schema[field], `${field} should be present`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// "Date added" / "added by" filtering (list_items_by_added, search_items
+// added_* params). Zotero can't filter on either server-side, so these
+// exercise the client-side filter plus every guard that turns a silent
+// wrong answer into a visible warning.
+// ---------------------------------------------------------------------------
+
+function jsonRes(body) {
+  return { ok: true, status: 200, statusText: "", text: async () => JSON.stringify(body), json: async () => body };
+}
+
+function mkItem(key, dateAdded, createdByUser, extra = {}) {
+  const it = { key, data: { key, title: `Title ${key}`, itemType: "journalArticle", dateAdded, creators: [] }, meta: {} };
+  if (createdByUser) it.meta.createdByUser = createdByUser;
+  return { ...it, ...extra };
+}
+
+test("parseDateBound: date-only lower bound = start of day UTC, upper bound = end of day UTC (inclusive)", async () => {
+  const { parseDateBound } = await freshImport({});
+  assert.equal(parseDateBound("2026-09-01", "added_after"), Date.parse("2026-09-01T00:00:00.000Z"));
+  assert.equal(parseDateBound("2026-09-01", "added_before", { endOfDay: true }), Date.parse("2026-09-01T23:59:59.999Z"));
+});
+
+test("parseDateBound: accepts a full ISO date-time, and undefined means 'no bound'", async () => {
+  const { parseDateBound } = await freshImport({});
+  assert.equal(parseDateBound("2026-09-01T08:30:00Z", "added_after"), Date.parse("2026-09-01T08:30:00Z"));
+  assert.equal(parseDateBound(undefined, "added_after"), null);
+});
+
+test("parseDateBound: rejects garbage, rolled-over dates (2026-02-31) and non-ISO formats with a parameter-named error", async () => {
+  const { parseDateBound } = await freshImport({});
+  for (const bad of ["yesterday", "2026-02-31", "01.09.2026", "2026-13-01", "   "]) {
+    assert.throws(() => parseDateBound(bad, "added_after"), /added_after/, `expected '${bad}' to be rejected`);
+  }
+});
+
+test("resolveAddedFilter: null when nothing requested; throws when added_after > added_before; rejects blank added_by", async () => {
+  const { resolveAddedFilter } = await freshImport({});
+  assert.equal(resolveAddedFilter({}), null);
+  assert.throws(() => resolveAddedFilter({ added_after: "2026-09-10", added_before: "2026-09-01" }), /later than/);
+  assert.throws(() => resolveAddedFilter({ added_by: "  " }), /added_by/);
+  const f = resolveAddedFilter({ added_after: "2026-09-01", added_before: "2026-09-01", added_by: " Anna " });
+  assert.equal(f.addedBy, "Anna");
+  assert.ok(f.afterMs < f.beforeMs, "same-day after/before must form a non-empty one-day window");
+});
+
+test("resolveAddedBy: prefers meta.createdByUser; personal-library items fall back to the key owner; else 'unknown'", async () => {
+  const { resolveAddedBy } = await freshImport({});
+  const owner = { id: "1", username: "uwe", displayName: "Uwe P" };
+  const grp = { type: "groups", id: "9", name: "G" };
+  const usr = { type: "users", id: "1", name: "My Library" };
+  const a = resolveAddedBy({ ...mkItem("A", "2026-09-01T00:00:00Z", { id: 5, username: "anna", name: "Anna M" }), _library: grp }, owner);
+  assert.equal(a.source, "createdByUser");
+  assert.equal(a.username, "anna");
+  assert.equal(a.id, "5");
+  const b = resolveAddedBy({ ...mkItem("B", "2026-09-01T00:00:00Z"), _library: usr }, owner);
+  assert.equal(b.source, "libraryOwner");
+  assert.equal(b.username, "uwe");
+  assert.equal(resolveAddedBy({ ...mkItem("C", "2026-09-01T00:00:00Z"), _library: grp }, owner).source, "unknown");
+  assert.equal(resolveAddedBy({ ...mkItem("D", "2026-09-01T00:00:00Z"), _library: usr }, null).source, "unknown");
+});
+
+test("addedByMatches: exact, case-insensitive on username / display name / id — no substring matches", async () => {
+  const { addedByMatches } = await freshImport({});
+  const info = { source: "createdByUser", id: "5", username: "anna", name: "Anna M" };
+  assert.ok(addedByMatches(info, "ANNA"));
+  assert.ok(addedByMatches(info, "anna m"));
+  assert.ok(addedByMatches(info, "5"));
+  assert.ok(!addedByMatches(info, "ann"), "substring must not match (would make 'anna' also hit 'johanna')");
+  assert.ok(!addedByMatches({ source: "unknown" }, "anna"));
+});
+
+test("filterItemsByAdded: date window + user filter, with every exclusion reason counted (none silently dropped)", async () => {
+  const { filterItemsByAdded, resolveAddedFilter } = await freshImport({});
+  const grp = { type: "groups", id: "9", name: "G" };
+  const items = [
+    mkItem("IN", "2026-09-05T10:00:00Z", { id: 5, username: "anna" }),
+    mkItem("OTHERUSER", "2026-09-05T10:00:00Z", { id: 6, username: "bob" }),
+    mkItem("TOOOLD", "2026-08-01T10:00:00Z", { id: 5, username: "anna" }),
+    mkItem("NODATE", undefined, { id: 5, username: "anna" }),
+    mkItem("NOUSER", "2026-09-05T10:00:00Z"),
+  ].map((it) => ({ ...it, _library: grp }));
+  const filter = resolveAddedFilter({ added_after: "2026-09-01", added_by: "anna" });
+  const { items: kept, stats } = filterItemsByAdded(items, filter, null);
+  assert.deepEqual(kept.map((i) => i.key), ["IN"]);
+  assert.equal(stats.missingDate, 1);
+  assert.equal(stats.userUnknown, 1);
+  assert.equal(stats.userReported, 2);
+});
+
+test("addedFilterWarnings: when NO item reported 'added by', says the user filter could not be applied (not '0 results')", async () => {
+  const { addedFilterWarnings, resolveAddedFilter } = await freshImport({});
+  const filter = resolveAddedFilter({ added_by: "anna" });
+  const text = addedFilterWarnings({ missingDate: 0, userReported: 0, userUnknown: 4 }, filter);
+  assert.match(text, /could NOT be applied/);
+  assert.match(text, /anna/);
+  const partial = addedFilterWarnings({ missingDate: 0, userReported: 3, userUnknown: 1 }, filter);
+  assert.match(partial, /1 date-matching item\(s\) had no "added by"/);
+  assert.equal(addedFilterWarnings({ missingDate: 0, userReported: 3, userUnknown: 0 }, filter), "");
+});
+
+test("listItemsByAddedInLibrary: requests sort=dateAdded desc and stops after the page that passes added_after", async () => {
+  const { listItemsByAddedInLibrary, resolveAddedFilter } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const lib = { type: "groups", id: "9", name: "DarTwin" };
+  // Full page of 100: 3 in range, then older ones -> must stop after this page.
+  const page1 = [];
+  for (let i = 0; i < 100; i++) {
+    const day = i < 3 ? "2026-09-2" + (9 - i) : "2026-08-" + String(28 - Math.min(i, 27)).padStart(2, "0");
+    page1.push(mkItem(`K${i}`, `${day}T12:00:00Z`, { id: 5, username: "anna" }));
+  }
+  const urls = [];
+  globalThis.fetch = async (url) => { urls.push(url); return jsonRes(page1); };
+  const r = await listItemsByAddedInLibrary(lib, resolveAddedFilter({ added_after: "2026-09-01" }), { limit: 25, owner: null });
+  assert.equal(urls.length, 1, "must not fetch a second page once past added_after");
+  assert.match(urls[0], /\/groups\/9\/items\/top\?/);
+  assert.match(urls[0], /sort=dateAdded/);
+  assert.match(urls[0], /direction=desc/);
+  assert.deepEqual(r.items.map((i) => i.key), ["K0", "K1", "K2"]);
+  assert.equal(r.stats.unsorted, false);
+});
+
+test("listItemsByAddedInLibrary: an unsorted response disables the early stop and scans on (guard 4)", async () => {
+  const { listItemsByAddedInLibrary, resolveAddedFilter } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const lib = { type: "groups", id: "9", name: "G" };
+  const page1 = [];
+  for (let i = 0; i < 100; i++) page1.push(mkItem(`P${i}`, "2026-08-01T00:00:00Z", { id: 5, username: "anna" }));
+  page1[50] = mkItem("OUTOFORDER", "2026-09-15T00:00:00Z", { id: 5, username: "anna" }); // newer after older = unsorted
+  const page2 = [mkItem("LATE", "2026-09-20T00:00:00Z", { id: 5, username: "anna" })];
+  globalThis.fetch = fakeFetchQueue([{ status: 200, body: JSON.stringify(page1) }, { status: 200, body: JSON.stringify(page2) }]);
+  const r = await listItemsByAddedInLibrary(lib, resolveAddedFilter({ added_after: "2026-09-01" }), { limit: 25, owner: null });
+  assert.equal(r.stats.unsorted, true);
+  assert.deepEqual(r.items.map((i) => i.key).sort(), ["LATE", "OUTOFORDER"]);
+});
+
+test("listItemsByAddedInLibrary: reports hitLimit instead of silently truncating", async () => {
+  const { listItemsByAddedInLibrary } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const lib = { type: "groups", id: "9", name: "G" };
+  const page = [1, 2, 3].map((n) => mkItem(`L${n}`, `2026-09-0${4 - n}T00:00:00Z`, { id: 5, username: "anna" }));
+  globalThis.fetch = async () => jsonRes(page);
+  const r = await listItemsByAddedInLibrary(lib, null, { limit: 2, owner: null });
+  assert.equal(r.items.length, 2);
+  assert.equal(r.hitLimit, true);
+});
+
+test("LOCAL mode: 'added by' (Zotero's 'Hinzugefügt von' column) present as meta.createdByUser is filtered on", async () => {
+  // Assumption confirmed by the user: the local Zotero database exposes the
+  // 'added by' column, so the local API is expected to return
+  // meta.createdByUser just like the Web API does. This test pins that path.
+  const { listItemsByAdded, resolveAddedFilter } = await freshImport({ ZOTERO_LOCAL: "true" });
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(url);
+    return jsonRes([
+      mkItem("MINE", "2026-09-10T09:00:00Z", { id: 11, username: "uwe", name: "Uwe Pfeuffer" }),
+      mkItem("THEIRS", "2026-09-09T09:00:00Z", { id: 12, username: "anna", name: "Anna M" }),
+    ]);
+  };
+  const filter = resolveAddedFilter({ added_by: "Uwe Pfeuffer" });
+  const { libraries, errors } = await listItemsByAdded(filter, {});
+  assert.deepEqual(errors, []);
+  assert.match(urls[0], /^http:\/\/127\.0\.0\.1:23119\/api\/users\/0\/items\/top\?/);
+  assert.equal(libraries.length, 1);
+  assert.deepEqual(libraries[0].items.map((i) => i.key), ["MINE"]);
+  assert.equal(libraries[0].stats.userUnknown, 0);
+});
+
+test("LOCAL mode: if the local API does NOT return 'added by', the report says the filter could not be applied", async () => {
+  const { listItemsByAdded, resolveAddedFilter, formatListByAddedReport } = await freshImport({ ZOTERO_LOCAL: "true" });
+  globalThis.fetch = async () => jsonRes([mkItem("X", "2026-09-10T09:00:00Z"), mkItem("Y", "2026-09-09T09:00:00Z")]);
+  const filter = resolveAddedFilter({ added_by: "uwe" });
+  const result = await listItemsByAdded(filter, {});
+  assert.equal(result.libraries[0].items.length, 0);
+  assert.equal(result.libraries[0].stats.userUnknown, 2);
+  const text = formatListByAddedReport(result, filter, 25);
+  assert.match(text, /could NOT be applied/);
+  assert.match(text, /library owner is unknown in local mode/);
+});
+
+test("WEB mode: My Library items count as added by the key owner (from /keys), group items by meta.createdByUser", async () => {
+  const { listItemsByAdded, resolveAddedFilter, getKeyOwner } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = async (url) => {
+    if (url.includes("/keys/")) return jsonRes({ userID: 1, username: "uwe" });
+    if (url.endsWith("/users/1/groups")) return jsonRes([{ id: 9, data: { name: "DarTwin" } }]);
+    if (url.includes("/users/1/items")) return jsonRes([mkItem("MYLIB", "2026-09-10T00:00:00Z")]);
+    if (url.includes("/groups/9/items")) {
+      return jsonRes([
+        mkItem("G_UWE", "2026-09-10T00:00:00Z", { id: 1, username: "uwe" }),
+        mkItem("G_ANNA", "2026-09-09T00:00:00Z", { id: 2, username: "anna" }),
+      ]);
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+  const { libraries } = await listItemsByAdded(resolveAddedFilter({ added_by: "uwe" }), {});
+  assert.equal(getKeyOwner().username, "uwe");
+  assert.deepEqual(libraries.map((l) => l.items.map((i) => i.key)), [["MYLIB"], ["G_UWE"]]);
+});
+
+test("listItemsByAdded: one library failing is reported, not silently skipped; a pinned library failing throws", async () => {
+  const { listItemsByAdded } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = async (url) => {
+    if (url.includes("/keys/")) return jsonRes({ userID: 1 });
+    if (url.endsWith("/users/1/groups")) return jsonRes([{ id: 9, data: { name: "DarTwin" } }]);
+    if (url.includes("/users/1/items")) return jsonRes([]);
+    return { ok: false, status: 403, statusText: "Forbidden", text: async () => JSON.stringify({ message: "no access" }), json: async () => ({}) };
+  };
+  const { errors } = await listItemsByAdded(null, {});
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /DarTwin/);
+  await assert.rejects(() => listItemsByAdded(null, { library_type: "group", library_id: "9" }), /403/);
+});
+
+test("formatItemSummary: shows 'Added: <date> by <user>' and flags an unreported adder explicitly", async () => {
+  const { formatItemSummary } = await freshImport({});
+  const grp = { type: "groups", id: "9", name: "G" };
+  const a = formatItemSummary({ ...mkItem("A", "2026-09-01T10:00:00Z", { id: 5, username: "anna", name: "Anna M" }), _library: grp });
+  assert.match(a, /\*\*Added\*\*: 2026-09-01T10:00:00Z by Anna M \(anna\)/);
+  const b = formatItemSummary({ ...mkItem("B", "2026-09-01T10:00:00Z"), _library: grp });
+  assert.match(b, /by \(not reported by Zotero\)/);
+});
+
+// ---------------------------------------------------------------------------
+// get_annotations: count first (Total-Results), then fetch exactly that many.
+// Without a usable count, max_annotations (default 500) is the safety cap.
+// ---------------------------------------------------------------------------
+
+function annRes(items, total) {
+  const headers = { get: (h) => (h.toLowerCase() === "total-results" && total !== undefined ? String(total) : null) };
+  return { ok: true, status: 200, statusText: "", headers, text: async () => JSON.stringify(items), json: async () => items };
+}
+
+function mkAnnotations(n, offset = 0) {
+  return Array.from({ length: n }, (_, i) => ({
+    key: `A${offset + i}`,
+    data: { itemType: "annotation", annotationType: "highlight", annotationText: `t${offset + i}`, annotationSortIndex: String(offset + i).padStart(6, "0") },
+  }));
+}
+
+function mkNote(key) {
+  return { key, data: { itemType: "note", note: "n" } };
+}
+
+// Serves a virtual list of child items; honors limit/start; optional header.
+function childServer(items, { header, urls = [] } = {}) {
+  return async (url) => {
+    urls.push(url);
+    const u = new URL(url);
+    const limit = Number(u.searchParams.get("limit"));
+    const start = Number(u.searchParams.get("start") || 0);
+    return annRes(items.slice(start, start + limit), header);
+  };
+}
+
+const pageUrls = (urls) => urls.filter((u) => !/[?&]limit=1(&|$)/.test(u));
+
+test("parseTotalResults: integer header -> number; missing, blank or garbage -> null (never a guess)", async () => {
+  const { parseTotalResults } = await freshImport({});
+  const r = (v) => ({ headers: { get: () => v } });
+  assert.equal(parseTotalResults(r("250")), 250);
+  assert.equal(parseTotalResults(r("0")), 0);
+  assert.equal(parseTotalResults(r(null)), null);
+  assert.equal(parseTotalResults(r("abc")), null);
+  assert.equal(parseTotalResults(r("-3")), null);
+  assert.equal(parseTotalResults({}), null, "a response object without headers at all must not throw");
+});
+
+test("WEB, header 250: 1 count request + exactly 3 page requests, all 250 fetched, one-line status", async () => {
+  const { fetchAllAnnotations, annotationFetchStatus } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const urls = [];
+  globalThis.fetch = childServer(mkAnnotations(250), { header: 250, urls });
+  const r = await fetchAllAnnotations("PDFKEY", "group", "9");
+  assert.equal(urls.length, 4);
+  assert.match(urls[0], /itemType=annotation/);
+  assert.match(urls[3], /limit=50&start=200/, "last page asks only for what's left");
+  assert.equal(r.annotations.length, 250);
+  assert.equal(r.complete, true);
+  assert.equal(annotationFetchStatus(r), "✅ Complete: 250 of 250 annotations fetched.");
+});
+
+test("WEB, header 0: only the count request", async () => {
+  const { fetchAllAnnotations } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const urls = [];
+  globalThis.fetch = childServer([], { header: 0, urls });
+  const r = await fetchAllAnnotations("PDFKEY", "group", "9");
+  assert.equal(urls.length, 1);
+  assert.equal(r.complete, true);
+});
+
+test("header count wins over max_annotations: header 800 fetches all 800 even with the default cap of 500", async () => {
+  const { fetchAllAnnotations } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = childServer(mkAnnotations(800), { header: 800 });
+  const r = await fetchAllAnnotations("PDFKEY", "group", "9");
+  assert.equal(r.annotations.length, 800);
+  assert.equal(r.fetches, 8);
+  assert.equal(r.complete, true);
+});
+
+test("LOCAL, header known: one single page request (local API has no max limit)", async () => {
+  const { fetchAllAnnotations } = await freshImport({ ZOTERO_LOCAL: "true" });
+  const urls = [];
+  globalThis.fetch = childServer(mkAnnotations(250), { header: 250, urls });
+  const r = await fetchAllAnnotations("PDFKEY");
+  assert.deepEqual(pageUrls(urls).length, 1);
+  assert.match(pageUrls(urls)[0], /limit=250&start=0/);
+  assert.equal(r.annotations.length, 250);
+});
+
+test("no header, fewer than 500: fetches to the end; status says the total was counted by paging", async () => {
+  const { fetchAllAnnotations, annotationFetchStatus } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = childServer(mkAnnotations(230));
+  const r = await fetchAllAnnotations("PDFKEY", "group", "9");
+  assert.equal(r.countSource, "none");
+  assert.equal(r.annotations.length, 230);
+  assert.equal(r.complete, true);
+  assert.equal(
+    annotationFetchStatus(r),
+    "✅ Complete: 230 annotations fetched, end reached.\nℹ️ No Total-Results header from Zotero, total counted by paging."
+  );
+});
+
+test("no header, more than 500: stops at exactly 500 (5 web requests) and asks whether to continue", async () => {
+  const { fetchAllAnnotations, annotationFetchStatus } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const urls = [];
+  globalThis.fetch = childServer(mkAnnotations(10000), { urls });
+  const r = await fetchAllAnnotations("PDFKEY", "group", "9");
+  assert.equal(pageUrls(urls).length, 5, "never more than the cap without a count");
+  assert.equal(r.annotations.length, 500);
+  assert.equal(r.stopReason, "cap");
+  assert.equal(r.nextStart, 500);
+  assert.equal(
+    annotationFetchStatus(r, "PDF1"),
+    [
+      "⚠️ INCOMPLETE: 500 annotations fetched. More may exist.",
+      "ℹ️ No Total-Results header from Zotero, fetching stopped at safety cap.",
+      "❓ Ask the user: continue fetching — 500 more (default) or how many?",
+      "  → get_annotations(attachment_key='PDF1', start=500, max_annotations=<n, omit for 500>)",
+    ].join("\n")
+  );
+});
+
+test("no header, LOCAL: the cap is one request of max_annotations", async () => {
+  const { fetchAllAnnotations } = await freshImport({ ZOTERO_LOCAL: "true" });
+  const urls = [];
+  globalThis.fetch = childServer(mkAnnotations(10000), { urls });
+  const r = await fetchAllAnnotations("PDFKEY");
+  assert.equal(pageUrls(urls).length, 1);
+  assert.match(pageUrls(urls)[0], /limit=500&start=0/);
+  assert.equal(r.stopReason, "cap");
+});
+
+test("no header, continue with start=500 and a user-chosen max_annotations=250: exactly 250 more, no rounding", async () => {
+  const { fetchAllAnnotations, annotationFetchStatus } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const urls = [];
+  globalThis.fetch = childServer(mkAnnotations(10000), { urls });
+  const r = await fetchAllAnnotations("PDFKEY", "group", "9", { start: 500, maxAnnotations: 250 });
+  assert.equal(r.annotations.length, 250);
+  assert.equal(r.annotations[0].key, "A500");
+  assert.equal(r.nextStart, 750);
+  assert.match(pageUrls(urls).at(-1), /limit=50&start=700/);
+  assert.match(annotationFetchStatus(r), /INCOMPLETE: 250 annotations fetched\. More may exist\./);
+  assert.match(annotationFetchStatus(r), /start=750/);
+});
+
+test("header says 250 but the server runs dry at 120: stops, bounded, reports the mismatch", async () => {
+  const { fetchAllAnnotations, annotationFetchStatus } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const urls = [];
+  globalThis.fetch = childServer(mkAnnotations(120), { header: 250, urls });
+  const r = await fetchAllAnnotations("PDFKEY", "group", "9");
+  assert.ok(pageUrls(urls).length <= 3);
+  assert.equal(r.complete, false);
+  assert.equal(annotationFetchStatus(r), "⚠️ INCOMPLETE: Zotero reported 250, fetched 120 — the attachment probably changed; run again.");
+});
+
+test("a non-numeric Total-Results header is named in the status and treated as 'no count'", async () => {
+  const { fetchAllAnnotations, annotationFetchStatus } = await freshImport({ ZOTERO_LOCAL: "true" });
+  globalThis.fetch = childServer(mkAnnotations(30), { header: "lots" });
+  const r = await fetchAllAnnotations("PDFKEY");
+  assert.equal(r.headerIssue, "invalid");
+  assert.equal(r.annotations.length, 30);
+  assert.match(annotationFetchStatus(r), /header from Zotero is not a number \('lots'\), total counted by paging/);
+});
+
+test("count sample isn't an annotation -> the header is not trusted; skipped non-annotations are counted", async () => {
+  const { fetchAllAnnotations, annotationFetchStatus } = await freshImport({ ZOTERO_LOCAL: "true" });
+  const mixed = [mkNote("N0"), ...mkAnnotations(20)];
+  globalThis.fetch = childServer(mixed, { header: mixed.length });
+  const r = await fetchAllAnnotations("PDFKEY");
+  assert.equal(r.headerIssue, "not-an-annotation-count");
+  assert.equal(r.total, null);
+  assert.equal(r.annotations.length, 20);
+  const s = annotationFetchStatus(r);
+  assert.match(s, /counts all child items, not annotations/);
+  assert.match(s, /1 non-annotation child items were skipped/);
+});
+
+test("a full page with NO annotations stops immediately instead of paging on to the cap", async () => {
+  const { fetchAllAnnotations, annotationFetchStatus } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const urls = [];
+  globalThis.fetch = childServer(Array.from({ length: 1000 }, (_, i) => mkNote(`N${i}`)), { urls });
+  const r = await fetchAllAnnotations("PDFKEY", "group", "9");
+  assert.equal(pageUrls(urls).length, 1);
+  assert.equal(r.stopReason, "page-without-annotations");
+  assert.match(annotationFetchStatus(r), /^⚠️ INCOMPLETE: stopped after 0 annotations — Zotero returned a page without annotations/);
+});
+
+test("with a header, a page holding no annotations also stops the loop", async () => {
+  const { fetchAllAnnotations } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const items = [...mkAnnotations(100), ...Array.from({ length: 100 }, (_, i) => mkNote(`N${i}`)), ...mkAnnotations(100, 100)];
+  const urls = [];
+  globalThis.fetch = childServer(items, { header: 300, urls });
+  const r = await fetchAllAnnotations("PDFKEY", "group", "9");
+  assert.equal(pageUrls(urls).length, 2);
+  assert.equal(r.stopReason, "page-without-annotations");
+});
+
+test("rejects an invalid max_annotations before any request", async () => {
+  const { fetchAllAnnotations } = await freshImport({ ZOTERO_LOCAL: "true" });
+  globalThis.fetch = async () => { throw new Error("must not be called"); };
+  await assert.rejects(() => fetchAllAnnotations("K", undefined, undefined, { maxAnnotations: 0 }), /max_annotations/);
+});
+
+// ---------------------------------------------------------------------------
+// Annotation output: "Page" = printed page label, "Position" = physical page
+// in the PDF, 0-based, from annotationPosition.pageIndex.
+// ---------------------------------------------------------------------------
+
+test("annotationPositionIndex: reads pageIndex from the JSON string Zotero stores (and from an object)", async () => {
+  const { annotationPositionIndex } = await freshImport({});
+  assert.equal(annotationPositionIndex({ annotationPosition: '{"pageIndex":11,"rects":[[1,2,3,4]]}' }), 11);
+  assert.equal(annotationPositionIndex({ annotationPosition: '{"pageIndex":0,"rects":[]}' }), 0, "0 is a valid position, not 'missing'");
+  assert.equal(annotationPositionIndex({ annotationPosition: { pageIndex: 3 } }), 3);
+});
+
+test("annotationPositionIndex: missing, broken JSON or a non-integer pageIndex -> null, never a guess", async () => {
+  const { annotationPositionIndex } = await freshImport({});
+  assert.equal(annotationPositionIndex({}), null);
+  assert.equal(annotationPositionIndex({ annotationPosition: "{not json" }), null);
+  assert.equal(annotationPositionIndex({ annotationPosition: '{"rects":[]}' }), null);
+  assert.equal(annotationPositionIndex({ annotationPosition: '{"pageIndex":"4"}' }), null);
+  assert.equal(annotationPositionIndex({ annotationPosition: '{"pageIndex":-1}' }), null);
+});
+
+test("formatAnnotation: shows Page (label) and Position (0-based) side by side", async () => {
+  const { formatAnnotation } = await freshImport({});
+  const text = formatAnnotation({
+    key: "AN1",
+    data: {
+      itemType: "annotation", annotationType: "highlight", annotationPageLabel: "345",
+      annotationPosition: '{"pageIndex":11,"rects":[[10,20,30,40]]}', annotationText: "hi",
+    },
+  });
+  assert.equal(text, 'Key: AN1\nType: highlight\nPage: 345\nPosition: 11\nHighlighted text: "hi"');
+});
+
+test("formatAnnotation: leaves out Page / Position when Zotero has no value", async () => {
+  const { formatAnnotation } = await freshImport({});
+  const text = formatAnnotation({ key: "AN2", data: { itemType: "annotation", annotationType: "note", annotationComment: "c" } });
+  assert.equal(text, "Key: AN2\nType: note\nNote: c");
+});
+
+// ---------------------------------------------------------------------------
+// Registration check through the PUBLIC MCP interface: a real MCP client
+// connected in-memory lists the tools, exactly as Claude Desktop would see
+// them. Confirms that every schema in toolSchemas was actually registered,
+// with the same fields — without touching any SDK internals.
+// ---------------------------------------------------------------------------
+
+test("every tool in toolSchemas is registered with the SDK, with the same input fields (via public listTools)", async () => {
+  const mod = await freshImport({ ZOTERO_LOCAL: "true" });
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+  await mod.server.connect(serverSide);
+  const client = new Client({ name: "test", version: "1" });
+  await client.connect(clientSide);
+  try {
+    const { tools } = await client.listTools();
+    const listed = Object.fromEntries(tools.map((t) => [t.name, Object.keys(t.inputSchema.properties || {}).sort()]));
+    assert.deepEqual(Object.keys(listed).sort(), Object.keys(mod.toolSchemas).sort());
+    for (const [name, shape] of Object.entries(mod.toolSchemas)) {
+      assert.deepEqual(listed[name], Object.keys(shape).sort(), `input fields of '${name}' differ between toolSchemas and the SDK`);
+    }
+  } finally {
+    await client.close();
   }
 });
