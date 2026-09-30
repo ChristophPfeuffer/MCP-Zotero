@@ -67,7 +67,10 @@ function buildApiError(url, status, statusText, bodyText) {
     }
   }
 
-  const meaning = STATUS_MEANINGS[status] || "Unrecognized status — see the Zotero Web API docs.";
+  const meaning =
+    USE_LOCAL && status === 403
+      ? `Forbidden - Zotero's local API is not enabled (or refused the request). ${LOCAL_API_SETTING}`
+      : STATUS_MEANINGS[status] || "Unrecognized status — see the Zotero Web API docs.";
   const lines = [
     `Zotero API error: HTTP ${status}${statusText ? " " + statusText : ""}`,
     `Endpoint: ${safeUrl}`,
@@ -86,13 +89,103 @@ function buildApiError(url, status, statusText, bodyText) {
   return err;
 }
 
+// ---------------------------------------------------------------------------
+// Network errors: Node's fetch() reports an unreachable server only as the
+// opaque "TypeError: fetch failed" (the real reason is in err.cause.code).
+// Turn that into an actionable message. The most common cause in local mode is
+// that the Zotero desktop app simply is not running.
+//
+// Line 1 of the message is self-contained on purpose: some callers (e.g. the
+// search error list) only show the first line.
+// ---------------------------------------------------------------------------
+
+const LOCAL_API_SETTING =
+  'In Zotero, enable Settings > Advanced > "Allow other applications on this computer to communicate with Zotero".';
+
+const TLS_ERROR_CODES = new Set([
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "CERT_HAS_EXPIRED",
+]);
+
+// True only for genuine network-level failures, so unrelated errors pass through unchanged.
+function isNetworkError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (err.cause && typeof err.cause === "object" && err.cause.code) return true;
+  if (err instanceof TypeError && /fetch failed/i.test(err.message || "")) return true;
+  return err.name === "AbortError" || err.name === "TimeoutError";
+}
+
+function buildNetworkError(url, err, useLocal = USE_LOCAL) {
+  const code = (err && err.cause && err.cause.code) || (err && err.code) || null;
+  const detail = code || (err && err.message) || "unknown network error";
+  const safeUrl = API_KEY ? url.split(API_KEY).join("***REDACTED***") : url;
+  const timedOut =
+    err && (err.name === "AbortError" || err.name === "TimeoutError");
+
+  let headline;
+  const hints = [];
+
+  if (useLocal) {
+    const where = "Zotero's local API (127.0.0.1:23119)";
+    if (code === "ECONNREFUSED") {
+      headline = `Cannot reach ${where}: connection refused - the Zotero desktop app does not seem to be running.`;
+      hints.push("Start Zotero and try again.");
+      hints.push(`If Zotero is running, check the local API setting. ${LOCAL_API_SETTING}`);
+    } else if (timedOut || code === "ETIMEDOUT" || (code && code.startsWith("UND_ERR_") && code.includes("TIMEOUT"))) {
+      headline = `Cannot reach ${where}: the request timed out - Zotero may be busy, starting up, or blocked.`;
+      hints.push("Wait a moment and retry; make sure Zotero is running and not showing a modal dialog.");
+    } else {
+      headline = `Cannot reach ${where}: ${detail}.`;
+      hints.push("Make sure the Zotero desktop app is running, then retry.");
+      hints.push(`Local API setting: ${LOCAL_API_SETTING}`);
+    }
+    hints.push("Alternative: switch to Web API mode (ZOTERO_LOCAL=false plus ZOTERO_API_KEY) - it works without the Zotero app.");
+  } else {
+    const where = "the Zotero Web API (api.zotero.org)";
+    if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
+      headline = `Cannot reach ${where}: DNS lookup failed (${code}) - no internet connection or a DNS problem.`;
+      hints.push("Check your internet connection and retry.");
+    } else if (TLS_ERROR_CODES.has(code)) {
+      headline = `Cannot reach ${where}: TLS certificate problem (${code}) - possibly a proxy or security tool inspecting HTTPS traffic.`;
+      hints.push("The certificate of the connection could not be verified.");
+    } else if (timedOut || code === "ETIMEDOUT" || code === "ECONNRESET" || (code && code.startsWith("UND_ERR_") && code.includes("TIMEOUT"))) {
+      headline = `Cannot reach ${where}: the connection timed out or was interrupted (${detail}).`;
+      hints.push("Check your internet connection, VPN, proxy or firewall, then retry.");
+    } else {
+      headline = `Cannot reach ${where}: ${detail}.`;
+      hints.push("Check your internet connection, VPN, proxy or firewall, then retry.");
+    }
+    hints.push("Alternative: use the local API (ZOTERO_LOCAL=true) with the Zotero desktop app running.");
+  }
+
+  const lines = [headline, ...hints, `Endpoint: ${safeUrl}`];
+  const out = new Error(lines.join("\n"));
+  out.networkError = true;
+  out.code = code;
+  out.cause = err;
+  return out;
+}
+
+// fetch() with a readable error when the server cannot be reached at all.
+async function zoteroFetch(url, options) {
+  try {
+    return await fetch(url, options);
+  } catch (err) {
+    if (isNetworkError(err)) throw buildNetworkError(url, err);
+    throw err;
+  }
+}
+
 // Fetch not scoped to any library (key info, group listing).
 async function zoteroFetchRaw(path) {
   if (!API_KEY) {
     throw new Error("ZOTERO_API_KEY is required for this operation.");
   }
   const url = `${BASE_URL}${path}`;
-  const res = await fetch(url, {
+  const res = await zoteroFetch(url, {
     headers: { Accept: "application/json", "Zotero-API-Key": API_KEY },
   });
   if (!res.ok) {
@@ -109,7 +202,7 @@ async function singleFetch(type, id, path, { withTotal = false } = {}) {
   const url = `${BASE_URL}/${type}/${encodeURIComponent(id)}${path}`;
   const headers = { Accept: "application/json" };
   if (!USE_LOCAL && API_KEY) headers["Zotero-API-Key"] = API_KEY;
-  const res = await fetch(url, { headers });
+  const res = await zoteroFetch(url, { headers });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw buildApiError(url, res.status, res.statusText, body);
@@ -1996,10 +2089,17 @@ const isMainModule = import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMainModule) {
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  // stderr only: stdout carries the MCP protocol. Never print the API key.
+  console.error(
+    `[zotero-annotations] ready (${USE_LOCAL ? "local API " + BASE_URL : "Web API " + BASE_URL}); waiting for requests on stdio`
+  );
 }
 
 export {
   buildApiError,
+  buildNetworkError,
+  isNetworkError,
+  zoteroFetch,
   normalizeType,
   inferType,
   isBlank,

@@ -1,6 +1,27 @@
 # MCP-Zotero
 Zotero MCP Server
 
+## Installation
+
+Double-click the launcher for your system (same folder as `install.js`):
+
+- **Windows:** `installWIN.cmd`
+- **macOS:** `installMAC.command` (if macOS blocks it: open Terminal, type
+  `bash `, drag the file in, press Enter)
+
+Both run `node install.js`. If Node.js is not found, they download the newest
+LTS release from nodejs.org into a user folder (`%LOCALAPPDATA%\zotero-mcp` or
+`~/.zotero-mcp`, no admin rights), verify its SHA-256 checksum and use it.
+`ZOTERO_NODE_CHANNEL=current` picks the newest Current release instead;
+`ZOTERO_NO_NODE_DOWNLOAD=1` disables the download.
+
+On macOS, `install.js` stores the absolute Node path in the Claude Desktop
+config, since Claude Desktop does not inherit the shell `PATH`.
+
+If Zotero can't be reached, tool errors say why (e.g. "the Zotero desktop app
+does not seem to be running", DNS, TLS or timeout problems) instead of
+Node's bare "fetch failed".
+
 ## Filtering by date added / added by
 
 Zotero's API cannot filter on `dateAdded` or on who added an item server-side
