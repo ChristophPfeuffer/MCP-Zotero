@@ -6,7 +6,7 @@
 # 1) Uses a Node.js 20+ from PATH, Homebrew or nvm if there is one.
 # 2) Otherwise re-uses, or downloads, a private copy in
 #      ~/Library/Application Support/node
-#    shared by the Zotero MCP and Obsidian MCP installers. Only the build for
+#    shared by the Zotero MCP, Obsidian plugin and Obsidian bridge installers. Only the build for
 #    this Mac's CPU is downloaded (newest LTS; MCP_NODE_CHANNEL=current for
 #    the newest "Current" release). The SHA-256 checksum is verified before
 #    anything is unpacked. No admin rights, no shell profile changes.

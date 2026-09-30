@@ -7,7 +7,7 @@ rem
 rem 1) Uses Node.js from PATH if it is version 20 or newer.
 rem 2) Otherwise re-uses, or downloads, a private copy in
 rem      %LOCALAPPDATA%\node
-rem    shared by the Zotero MCP and Obsidian MCP installers. Only the build
+rem    shared by the Zotero MCP, Obsidian plugin and Obsidian bridge installers. Only the build
 rem    for this Windows machine is downloaded (newest LTS; set
 rem    MCP_NODE_CHANNEL=current for the newest "Current" release). The
 rem    SHA-256 checksum is verified before anything is unpacked. No admin

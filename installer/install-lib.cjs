@@ -1,7 +1,8 @@
-// Shared installer helpers for the Zotero MCP and the Obsidian REST API
-// plugin. This file is kept IDENTICAL in both repositories
-// (MCP-Zotero/installer/ and obsidian-local-rest-api/installer/) — change it
-// in one, copy it to the other, and run both test suites.
+// Shared installer helpers for the Zotero MCP, the Obsidian REST API plugin
+// and the Obsidian MCP bridge. This file is kept IDENTICAL in all three
+// repositories (MCP-Zotero, obsidian-local-rest-api, MCP-Bridge-Obsidian, each
+// under installer/) — change it in one, copy it to the others, and run all
+// three test suites.
 //
 // Rules every installer built on this follows:
 //   - Install targets live in the per-user app-data folder, not in the repo:
@@ -333,16 +334,196 @@ function ensureNodeCommand({ wrapperDir, platform = process.platform, execPath =
   return { command: wrapperPath, status };
 }
 
+const WRAPPER_FILE = "node-wrapper.cmd";
+
+// The Node binary an existing node-wrapper.cmd forwards to, or null.
+function readWrapperTarget(file, readFile = fs.readFileSync) {
+  let text;
+  try {
+    text = readFile(file, "utf8");
+  } catch {
+    return null;
+  }
+  const m = /^"([^"\r\n]+)" %\*\r?$/m.exec(text);
+  return m ? m[1] : null;
+}
+
+// Places a node-wrapper.cmd may already be, most specific first, no duplicates:
+// the folder remembered by this installer, folders other Claude Desktop
+// entries already use (the wrapper is shared by the Zotero MCP and the
+// Obsidian bridge), and the default %LOCALAPPDATA%\node-wrapper.
+function wrapperCandidates({ rememberedDir = null, config = null, defaultDir = defaultTarget("node-wrapper", { platform: "win32" }) } = {}) {
+  const dirs = [];
+  const add = (d) => {
+    if (d && !dirs.some((x) => x.toLowerCase() === d.toLowerCase())) dirs.push(d);
+  };
+  add(rememberedDir);
+  const servers = (config && config.mcpServers) || {};
+  for (const entry of Object.values(servers)) {
+    const cmd = entry && typeof entry.command === "string" ? entry.command : "";
+    if (path.win32.basename(cmd).toLowerCase() === WRAPPER_FILE) add(path.win32.dirname(cmd));
+  }
+  add(defaultDir);
+  return dirs;
+}
+
+// Windows only (null elsewhere). Uses an existing wrapper without asking —
+// wherever it is found among the candidates — and only asks for a folder when
+// there is none yet, or when --change-locations was given.
+async function chooseWrapperDir(prompter, { rememberedDir = null, config = null, changeLocations = false, platform = process.platform, exists = fs.existsSync, execPath = process.execPath, log = out, defaultDir } = {}) {
+  if (platform !== "win32") return null;
+  const candidates = wrapperCandidates({ rememberedDir, config, ...(defaultDir ? { defaultDir } : {}) });
+  if (!changeLocations) {
+    for (const dir of candidates) {
+      const file = path.join(dir, WRAPPER_FILE);
+      if (!exists(file)) continue;
+      const target = readWrapperTarget(file);
+      log.debug(
+        target && target.toLowerCase() === execPath.toLowerCase()
+          ? `Node wrapper: ${file} (already there, up to date)`
+          : `Node wrapper: ${file} (already there; points to ${target || "an unknown Node"}, this Node is ${execPath})`
+      );
+      return dir;
+    }
+  }
+  return prompter.askPath("Node wrapper folder", candidates[0]);
+}
+
+// Like ensureNodeCommand, but asks before changing an existing wrapper that
+// points to another Node (it's shared, so the other MCP uses it too).
+// Returns { command, status }: status "created" | "updated" | "unchanged" |
+// "kept" (user declined the update) | "not-needed" (macOS/Linux).
+async function ensureNodeWrapper(prompter, { wrapperDir, platform = process.platform, execPath = process.execPath, log = out } = {}) {
+  if (platform !== "win32") return { command: execPath, status: "not-needed" };
+  const file = path.join(wrapperDir, WRAPPER_FILE);
+  if (fs.existsSync(file)) {
+    const target = readWrapperTarget(file);
+    if (fs.readFileSync(file, "utf8") === nodeWrapperContent(execPath)) return { command: file, status: "unchanged" };
+    const q = `node-wrapper.cmd points to ${target || "an unknown Node"}. Point it to ${execPath}? (shared by all MCP entries using it)`;
+    if (!(await prompter.confirm(q))) {
+      log.warn("node-wrapper.cmd left as it was.");
+      return { command: file, status: "kept" };
+    }
+  }
+  return { command: file, status: writeIfChanged(file, nodeWrapperContent(execPath)) };
+}
+
+// ---------------------------------------------------------------------------
+// Obsidian vaults (used by the plugin and the bridge installers)
+// ---------------------------------------------------------------------------
+
+// Where Obsidian keeps its list of known vaults.
+function obsidianConfigPath({ platform = process.platform, env = process.env, home = os.homedir() } = {}) {
+  if (platform === "win32") return path.join(env.APPDATA || path.join(home, "AppData", "Roaming"), "obsidian", "obsidian.json");
+  if (platform === "darwin") return path.join(home, "Library", "Application Support", "obsidian", "obsidian.json");
+  return path.join(env.XDG_CONFIG_HOME || path.join(home, ".config"), "obsidian", "obsidian.json");
+}
+
+// Vault folders from obsidian.json, most recently used first.
+function parseVaultList(jsonText) {
+  let data;
+  try {
+    data = JSON.parse(jsonText);
+  } catch {
+    return [];
+  }
+  const vaults = data && typeof data.vaults === "object" && data.vaults ? Object.values(data.vaults) : [];
+  return vaults
+    .filter((v) => v && typeof v.path === "string" && v.path)
+    .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+    .map((v) => v.path);
+}
+
+// Picks the vault: a remembered one that still exists is used as is; with
+// exactly one known vault that one is used; otherwise the known vaults are
+// listed (Enter = most recently used) or a folder can be typed/dragged in.
+// Throws if the result isn't an Obsidian vault (no .obsidian folder).
+async function chooseVault(prompter, { remembered = null, vaults, log = out, exists = fs.existsSync } = {}) {
+  const known = vaults || parseVaultList(readTextOrEmpty(obsidianConfigPath()));
+  let vault;
+  if (remembered && exists(remembered)) {
+    vault = remembered;
+    log.debug(`Vault: ${vault} (remembered)`);
+  } else if (known.length === 1) {
+    vault = known[0];
+    log.debug(`Vault: ${vault} (the only vault Obsidian knows about)`);
+  } else if (known.length > 1) {
+    console.log("\n  Vaults Obsidian knows about:");
+    known.forEach((v, i) => console.log(`    ${i + 1}) ${v}`));
+    const answer = (await prompter.ask("Vault number, or a vault folder [1]: ")).trim();
+    const n = answer === "" ? 1 : Number(answer);
+    vault = Number.isInteger(n) && n >= 1 && n <= known.length ? known[n - 1] : path.resolve(stripQuotes(answer));
+  } else {
+    vault = path.resolve(stripQuotes(await prompter.ask("Vault folder (drag it in here): ")));
+  }
+  if (!exists(path.join(vault, ".obsidian"))) {
+    throw new Error(`${vault} doesn't look like an Obsidian vault (no .obsidian folder).`);
+  }
+  return vault;
+}
+
+function readTextOrEmpty(file) {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // npm
 // ---------------------------------------------------------------------------
 
-// Windows ships npm as npm.cmd; since CVE-2024-27980 Node refuses to spawn
-// .cmd files without shell: true. Every argument passed here is a fixed
-// string from the installers, never user input, so the shell is safe.
-function runNpm(args, cwd, { platform = process.platform } = {}) {
-  const r = spawnSync("npm", args, { cwd, stdio: "inherit", shell: platform === "win32" });
-  if (r.error) throw new Error(`Couldn't run npm (${r.error.message}). Is npm on PATH?`);
+// How to start npm without a shell. npm is itself a Node program
+// (npm-cli.js) that ships next to the Node binary, so the installers run it
+// with the very Node that runs them: no PATH lookup, no npm.cmd, no shell.
+//   Windows:      <dir of node.exe>\node_modules\npm\bin\npm-cli.js
+//   macOS/Linux:  <prefix>/lib/node_modules/npm/bin/npm-cli.js (node in <prefix>/bin)
+// Only if that file isn't found: macOS/Linux start `npm` from PATH (no shell
+// needed there); Windows has to go through the shell, because npm.cmd can't
+// be started otherwise (CVE-2024-27980). Then the command is one fixed string
+// and every argument is checked against a strict pattern first — passing an
+// argument list together with shell: true is what Node warns about (DEP0190),
+// since those arguments would be concatenated unescaped.
+const SAFE_NPM_ARG = /^[A-Za-z0-9:=._@/-]+$/;
+
+function npmInvocation(args, { platform = process.platform, execPath = process.execPath, exists = fs.existsSync } = {}) {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const cliCandidates =
+    platform === "win32"
+      ? [p.join(p.dirname(execPath), "node_modules", "npm", "bin", "npm-cli.js")]
+      : [p.join(p.dirname(execPath), "..", "lib", "node_modules", "npm", "bin", "npm-cli.js")];
+  const cli = cliCandidates.find((c) => exists(c));
+  if (cli) return { command: execPath, args: [cli, ...args], shell: false };
+  if (platform !== "win32") return { command: "npm", args, shell: false };
+  for (const a of args) {
+    if (!SAFE_NPM_ARG.test(a)) throw new Error(`Refusing to pass "${a}" to npm through the shell.`);
+  }
+  return { command: ["npm", ...args].join(" "), args: null, shell: true };
+}
+
+// Runs npm and returns its exit status. Quiet by default: npm's own output
+// (test lists, summaries, progress) is captured and only shown when the
+// command fails, so the installer shows just its own one-line results.
+function runNpm(args, cwd, { verbose = false, log = out, ...opts } = {}) {
+  const inv = npmInvocation(args, opts);
+  const spawnOpts = {
+    cwd,
+    shell: inv.shell,
+    stdio: verbose ? "inherit" : ["ignore", "pipe", "pipe"],
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+  };
+  const r = inv.args === null ? spawnSync(inv.command, spawnOpts) : spawnSync(inv.command, inv.args, spawnOpts);
+  if (r.error) throw new Error(`Couldn't run npm (${r.error.message}).`);
+  if (r.status !== 0 && !verbose) {
+    const output = `${r.stdout || ""}${r.stderr || ""}`.trim();
+    if (output) {
+      log.warn(`Output of "npm ${args.join(" ")}":`);
+      console.log(output);
+    }
+  }
   return r.status;
 }
 
@@ -369,5 +550,13 @@ module.exports = {
   applyClaudeEntry,
   nodeWrapperContent,
   ensureNodeCommand,
+  readWrapperTarget,
+  wrapperCandidates,
+  chooseWrapperDir,
+  ensureNodeWrapper,
+  obsidianConfigPath,
+  parseVaultList,
+  chooseVault,
+  npmInvocation,
   runNpm,
 };

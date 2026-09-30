@@ -1,5 +1,5 @@
-// Tests for install-lib.cjs. Kept IDENTICAL in both repositories, like the
-// library itself. Run with:  node --test "installer/*.test.cjs"
+// Tests for install-lib.cjs. Kept IDENTICAL in all three repositories, like
+// the library itself. Run with:  node --test "installer/*.test.cjs"
 
 "use strict";
 
@@ -173,4 +173,139 @@ test("ensureNodeCommand: Windows writes the wrapper once, then reports unchanged
 test("maskSecret: never shows the full secret", () => {
   assert.equal(lib.maskSecret("12345678"), "********");
   assert.equal(lib.maskSecret("abcdefghijkl"), "abcd****ijkl");
+});
+
+test("obsidianConfigPath: Obsidian's vault list on Windows and macOS", () => {
+  assert.equal(
+    lib.obsidianConfigPath({ platform: "win32", env: { APPDATA: "C:\\Users\\u\\AppData\\Roaming" }, home: "C:\\Users\\u" }),
+    path.join("C:\\Users\\u\\AppData\\Roaming", "obsidian", "obsidian.json")
+  );
+  assert.equal(lib.obsidianConfigPath({ platform: "darwin", env: {}, home: "/Users/u" }), path.join("/Users/u", "Library", "Application Support", "obsidian", "obsidian.json"));
+});
+
+test("parseVaultList: newest first; broken or empty files give an empty list", () => {
+  const json = JSON.stringify({ vaults: { a: { path: "/old", ts: 1 }, b: { path: "/new", ts: 5, open: true }, c: { ts: 9 } } });
+  assert.deepEqual(lib.parseVaultList(json), ["/new", "/old"]);
+  assert.deepEqual(lib.parseVaultList("not json"), []);
+  assert.deepEqual(lib.parseVaultList(""), []);
+  assert.deepEqual(lib.parseVaultList("{}"), []);
+});
+
+test("chooseVault: remembered vault or the only known vault is used without asking", async () => {
+  const v1 = tmpDir();
+  fs.mkdirSync(path.join(v1, ".obsidian"));
+  const noAsk = { ask: async () => assert.fail("must not ask") };
+  assert.equal(await lib.chooseVault(noAsk, { remembered: v1, vaults: ["/other"], log: quietLog() }), v1);
+  assert.equal(await lib.chooseVault(noAsk, { vaults: [v1], log: quietLog() }), v1);
+});
+
+test("chooseVault: several vaults -> Enter picks the most recent, a number picks that one", async () => {
+  const a = tmpDir();
+  const b = tmpDir();
+  fs.mkdirSync(path.join(a, ".obsidian"));
+  fs.mkdirSync(path.join(b, ".obsidian"));
+  const answers = ["", "2"];
+  const p = { ask: async () => answers.shift() };
+  const log = console.log;
+  console.log = () => {};
+  try {
+    assert.equal(await lib.chooseVault(p, { vaults: [a, b], log: quietLog() }), a);
+    assert.equal(await lib.chooseVault(p, { vaults: [a, b], log: quietLog() }), b);
+  } finally {
+    console.log = log;
+  }
+});
+
+test("chooseVault: a folder without .obsidian is refused", async () => {
+  const notVault = tmpDir();
+  await assert.rejects(() => lib.chooseVault({ ask: async () => notVault }, { vaults: [], log: quietLog() }), /doesn't look like an Obsidian vault/);
+});
+
+test("npmInvocation: runs npm-cli.js with the current Node — no shell (Windows and macOS layouts)", () => {
+  const win = lib.npmInvocation(["test"], { platform: "win32", execPath: "C:\\node\\node.exe", exists: (p) => p.endsWith("npm-cli.js") });
+  assert.equal(win.shell, false);
+  assert.equal(win.command, "C:\\node\\node.exe");
+  assert.equal(win.args[0], "C:\\node\\node_modules\\npm\\bin\\npm-cli.js");
+  assert.deepEqual(win.args.slice(1), ["test"]);
+  const mac = lib.npmInvocation(["ci"], { platform: "darwin", execPath: "/n/bin/node", exists: (p) => p.endsWith("npm-cli.js") });
+  assert.equal(mac.shell, false);
+  assert.equal(mac.args[0], "/n/lib/node_modules/npm/bin/npm-cli.js");
+});
+
+test("npmInvocation: without npm-cli.js, macOS uses npm from PATH without a shell", () => {
+  assert.deepEqual(lib.npmInvocation(["test"], { platform: "darwin", execPath: "/x/node", exists: () => false }), { command: "npm", args: ["test"], shell: false });
+});
+
+test("npmInvocation: Windows shell fallback is one fixed string (no argument list -> no DEP0190), unsafe args refused", () => {
+  const inv = lib.npmInvocation(["ci", "--omit=dev", "--no-fund"], { platform: "win32", execPath: "C:\\x\\node.exe", exists: () => false });
+  assert.deepEqual(inv, { command: "npm ci --omit=dev --no-fund", args: null, shell: true });
+  assert.throws(() => lib.npmInvocation(["test", "& calc"], { platform: "win32", execPath: "C:\\x\\node.exe", exists: () => false }), /Refusing/);
+});
+
+test("runNpm: quiet by default — output only shown when the command fails", () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { good: "node -e \"console.log('SHOULD-NOT-SHOW')\"", bad: "node -e \"console.log('SHOULD-SHOW');process.exit(3)\"" } }));
+  const log = quietLog();
+  const printed = [];
+  const orig = console.log;
+  console.log = (m) => printed.push(String(m));
+  try {
+    assert.equal(lib.runNpm(["run", "good"], dir, { log }), 0);
+    assert.ok(!printed.join("\n").includes("SHOULD-NOT-SHOW"));
+    assert.notEqual(lib.runNpm(["run", "bad"], dir, { log }), 0);
+    assert.ok(printed.join("\n").includes("SHOULD-SHOW"));
+  } finally {
+    console.log = orig;
+  }
+});
+
+test("readWrapperTarget: the Node path a wrapper forwards to", () => {
+  const dir = tmpDir();
+  const f = path.join(dir, "node-wrapper.cmd");
+  fs.writeFileSync(f, lib.nodeWrapperContent("C:\\Program Files\\nodejs\\node.exe"));
+  assert.equal(lib.readWrapperTarget(f), "C:\\Program Files\\nodejs\\node.exe");
+  assert.equal(lib.readWrapperTarget(path.join(dir, "missing.cmd")), null);
+});
+
+test("wrapperCandidates: remembered, then folders other Claude entries use, then the default — no duplicates", () => {
+  const config = { mcpServers: { zotero: { command: "C:\\W\\node-wrapper.cmd" }, other: { command: "node" }, again: { command: "c:\\w\\NODE-WRAPPER.CMD" } } };
+  assert.deepEqual(lib.wrapperCandidates({ rememberedDir: "C:\\R", config, defaultDir: "C:\\D" }), ["C:\\R", "C:\\W", "C:\\D"]);
+  assert.deepEqual(lib.wrapperCandidates({ config: {}, defaultDir: "C:\\D" }), ["C:\\D"]);
+});
+
+test("chooseWrapperDir: an existing wrapper is used without asking (e.g. the one the Zotero entry already uses)", async () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, "node-wrapper.cmd"), lib.nodeWrapperContent("C:\\n\\node.exe"));
+  const config = { mcpServers: { zotero: { command: path.join(dir, "node-wrapper.cmd") } } };
+  const noAsk = { askPath: async () => assert.fail("must not ask") };
+  const log = quietLog();
+  assert.equal(await lib.chooseWrapperDir(noAsk, { config, platform: "win32", execPath: "C:\\n\\node.exe", defaultDir: path.join(dir, "nope"), log }), dir);
+  assert.ok(log.lines.some((l) => /up to date/.test(l)));
+});
+
+test("chooseWrapperDir: asks only when no wrapper exists yet or --change-locations; null on macOS", async () => {
+  const empty = tmpDir();
+  let asked = 0;
+  const p = { askPath: async (_q, d) => (asked++, d) };
+  assert.equal(await lib.chooseWrapperDir(p, { platform: "win32", defaultDir: empty, log: quietLog() }), empty);
+  assert.equal(asked, 1);
+  fs.writeFileSync(path.join(empty, "node-wrapper.cmd"), lib.nodeWrapperContent("x"));
+  await lib.chooseWrapperDir(p, { platform: "win32", defaultDir: empty, changeLocations: true, log: quietLog() });
+  assert.equal(asked, 2);
+  assert.equal(await lib.chooseWrapperDir(p, { platform: "darwin" }), null);
+});
+
+test("ensureNodeWrapper: unchanged wrapper -> no question; outdated -> asks; declined -> kept as is", async () => {
+  const dir = tmpDir();
+  const f = path.join(dir, "node-wrapper.cmd");
+  const noAsk = { confirm: async () => assert.fail("must not ask") };
+  assert.equal((await lib.ensureNodeWrapper(noAsk, { wrapperDir: dir, platform: "win32", execPath: "C:\\a\\node.exe", log: quietLog() })).status, "created");
+  assert.equal((await lib.ensureNodeWrapper(noAsk, { wrapperDir: dir, platform: "win32", execPath: "C:\\a\\node.exe", log: quietLog() })).status, "unchanged");
+  const decline = scriptedPrompter(["n"]);
+  assert.equal((await lib.ensureNodeWrapper(decline, { wrapperDir: dir, platform: "win32", execPath: "C:\\b\\node.exe", log: quietLog() })).status, "kept");
+  assert.equal(lib.readWrapperTarget(f), "C:\\a\\node.exe");
+  const accept = scriptedPrompter(["y"]);
+  assert.equal((await lib.ensureNodeWrapper(accept, { wrapperDir: dir, platform: "win32", execPath: "C:\\b\\node.exe", log: quietLog() })).status, "updated");
+  assert.equal(lib.readWrapperTarget(f), "C:\\b\\node.exe");
+  assert.deepEqual(await lib.ensureNodeWrapper(noAsk, { platform: "darwin", execPath: "/n/node" }), { command: "/n/node", status: "not-needed" });
 });

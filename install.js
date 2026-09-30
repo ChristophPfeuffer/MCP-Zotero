@@ -116,19 +116,19 @@ function runChecks() {
   out.ok("All tests passed.");
 }
 
-async function chooseLocations(prompter, existingEntry, changeLocations) {
+async function chooseLocations(prompter, config, existingEntry, changeLocations) {
   const remembered = rememberedLocations(existingEntry);
-  const winWrapper = (dir) => (process.platform === "win32" ? dir || lib.defaultTarget("node-wrapper") : null);
   if (remembered && !changeLocations) {
-    const wrapperDir = winWrapper(remembered.wrapperDir);
     out.debug(`Install folder: ${remembered.targetDir}`);
-    if (wrapperDir) out.debug(`Node wrapper:   ${wrapperDir}`);
+    const wrapperDir = await lib.chooseWrapperDir(prompter, { rememberedDir: remembered.wrapperDir, config });
     out.debug("Remembered from the last run (node install.js --change-locations to change).");
     return { targetDir: remembered.targetDir, wrapperDir };
   }
   const targetDir = await prompter.askPath("Install the Zotero MCP to", (remembered && remembered.targetDir) || lib.defaultTarget("zotero-mcp"));
-  const wrapperDir =
-    process.platform === "win32" ? await prompter.askPath("Node wrapper folder", winWrapper(remembered && remembered.wrapperDir)) : null;
+  // An existing node-wrapper.cmd (e.g. the one the Obsidian bridge entry
+  // already uses) is taken as is; the folder is only asked for when there is
+  // none yet.
+  const wrapperDir = await lib.chooseWrapperDir(prompter, { rememberedDir: remembered && remembered.wrapperDir, config, changeLocations });
   return { targetDir, wrapperDir };
 }
 
@@ -155,7 +155,7 @@ async function chooseSettings(prompter, existingEntry, changeSettings) {
   return { useLocal, apiKey };
 }
 
-async function installFiles(targetDir, wrapperDir) {
+async function installFiles(prompter, targetDir, wrapperDir) {
   out.section("2/3 — Installing");
   const changed = lib.filesDiffer(HERE, targetDir, APP_FILES);
   const result = lib.syncFiles(HERE, targetDir, APP_FILES);
@@ -173,7 +173,7 @@ async function installFiles(targetDir, wrapperDir) {
   const marker = JSON.stringify({ installedBy: MARKER_ID, wrapperDir }, null, 2) + "\n";
   const m = lib.writeIfChanged(join(targetDir, MARKER_FILE), marker);
   (m === "unchanged" ? out.debug : out.ok)(`${MARKER_FILE}: ${m}`);
-  const node = lib.ensureNodeCommand({ wrapperDir });
+  const node = await lib.ensureNodeWrapper(prompter, { wrapperDir });
   if (node.status !== "not-needed") (node.status === "unchanged" ? out.debug : out.ok)(`node-wrapper.cmd: ${node.status}`);
   return node.command;
 }
@@ -185,13 +185,14 @@ export async function main() {
   runChecks();
 
   const configPath = lib.resolveConfigPath(lib.candidateConfigPaths()).path;
-  const existingEntry = lib.readClaudeConfig(configPath).mcpServers[SERVER_NAME];
+  const config = lib.readClaudeConfig(configPath);
+  const existingEntry = config.mcpServers[SERVER_NAME];
 
   const prompter = lib.createPrompter();
   try {
-    const { targetDir, wrapperDir } = await chooseLocations(prompter, existingEntry, changeLocations);
+    const { targetDir, wrapperDir } = await chooseLocations(prompter, config, existingEntry, changeLocations);
     const { useLocal, apiKey } = await chooseSettings(prompter, existingEntry, changeSettings);
-    const command = await installFiles(targetDir, wrapperDir);
+    const command = await installFiles(prompter, targetDir, wrapperDir);
 
     out.section("3/3 — Claude Desktop");
     const entry = buildEntry({ existingEntry, command, targetDir, useLocal, apiKey });
