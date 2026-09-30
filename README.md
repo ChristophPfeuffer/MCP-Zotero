@@ -9,14 +9,36 @@ Double-click the launcher for your system (same folder as `install.js`):
 - **macOS:** `installMAC.command` (if macOS blocks it: open Terminal, type
   `bash `, drag the file in, press Enter)
 
-Both run `node install.js`. If Node.js is not found, they download the newest
-LTS release from nodejs.org into a user folder (`%LOCALAPPDATA%\zotero-mcp` or
-`~/.zotero-mcp`, no admin rights), verify its SHA-256 checksum and use it.
-`ZOTERO_NODE_CHANNEL=current` picks the newest Current release instead;
-`ZOTERO_NO_NODE_DOWNLOAD=1` disables the download.
+The launcher uses a Node.js 20+ from PATH (macOS also Homebrew/nvm). If there is
+none, it re-uses or downloads one into `%LOCALAPPDATA%\node` (macOS:
+`~/Library/Application Support/node`) — only the build for this system, newest
+LTS, SHA-256 verified, no admin rights. This folder is shared with the Obsidian
+MCP installer. `MCP_NODE_CHANNEL=current` picks the newest Current release;
+`MCP_NO_NODE_DOWNLOAD=1` disables the download.
 
-On macOS, `install.js` stores the absolute Node path in the Claude Desktop
-config, since Claude Desktop does not inherit the shell `PATH`.
+`install.js` then:
+
+1. runs `npm ci` (if needed) and the test suite in this repo — nothing is
+   installed if a test fails;
+2. installs `index.js`, `package.json` and `package-lock.json` to
+   `%LOCALAPPDATA%\zotero-mcp` (macOS: `~/Library/Application Support/zotero-mcp`)
+   and runs `npm ci --omit=dev` there when the dependencies changed. The repo
+   is only the source;
+3. writes the Claude Desktop entry `zotero` (Windows: via
+   `%LOCALAPPDATA%\node-wrapper\node-wrapper.cmd`; macOS: absolute Node path).
+
+Every file and the Claude Desktop entry are compared first: unchanged ones are
+left alone, and you're only asked when something would change. The Claude
+Desktop config is backed up before each write.
+
+The first run asks for the install folders (Enter keeps the default), the mode
+(Web API or local Zotero app) and the API key; later runs reuse them.
+`--change-locations` / `--change-settings` re-ask; `NEW_API_KEY=<key>` replaces
+the key. A previous copy somewhere else (e.g. in the vault) is reported and
+left for you to delete.
+
+The shared helpers are in `installer/install-lib.cjs` — keep it identical to the
+copy in the Obsidian repo.
 
 If Zotero can't be reached, tool errors say why (e.g. "the Zotero desktop app
 does not seem to be running", DNS, TLS or timeout problems) instead of
