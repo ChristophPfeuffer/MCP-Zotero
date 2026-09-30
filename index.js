@@ -1006,22 +1006,6 @@ function annotationPositionIndex(data) {
   return Number.isInteger(idx) && idx >= 0 ? idx : null;
 }
 
-// One annotation as text. "Page" is the page label as printed (journal
-// pagination, e.g. "345" or "iv"); "Position" is the physical page in the
-// PDF file, counted from 0. Each line is left out when Zotero has no value.
-function formatAnnotation(item) {
-  const d = item.data || {};
-  const lines = [`Key: ${item.key}`];
-  if (d.annotationType) lines.push(`Type: ${d.annotationType}`);
-  if (d.annotationPageLabel) lines.push(`Page: ${d.annotationPageLabel}`);
-  const position = annotationPositionIndex(d);
-  if (position !== null) lines.push(`Position: ${position}`);
-  if (d.annotationColor) lines.push(`Color: ${d.annotationColor}`);
-  if (d.annotationText) lines.push(`Highlighted text: "${d.annotationText}"`);
-  if (d.annotationComment) lines.push(`Note: ${d.annotationComment}`);
-  return lines.join("\n");
-}
-
 // Status block shown above the annotations: a headline, then an ℹ️ line only
 // when the count header wasn't usable, then a question only when continuing
 // makes sense.
@@ -1210,14 +1194,6 @@ function addedByMatches(info, needle) {
   return [info.username, info.name, info.id].some((v) => typeof v === "string" && v.toLowerCase() === n);
 }
 
-function formatAddedBy(info) {
-  if (!info || info.source === "unknown") return "(not reported by Zotero)";
-  const label = info.name && info.username && info.name !== info.username
-    ? `${info.name} (${info.username})`
-    : info.name || info.username || `user ${info.id}`;
-  return info.source === "libraryOwner" ? `${label} — library owner` : label;
-}
-
 // Applies the filter to an already-fetched list of items (search_items path).
 // Never drops an item silently: every exclusion reason is counted.
 function filterItemsByAdded(items, filter, owner = keyOwner) {
@@ -1376,22 +1352,6 @@ function describeAddedFilter(filter) {
   return parts.join(", ");
 }
 
-function formatListByAddedReport({ libraries, errors }, filter, limit) {
-  const sections = [`# Items ${describeAddedFilter(filter)}`, "Newest-added first. Dates are UTC."];
-  for (const { library, items, stats, hitLimit } of libraries) {
-    const libLabel = library.name || `${library.type}/${library.id}`;
-    const lines = [`## ${libLabel}`, `Matches shown: ${items.length}${hitLimit ? ` (limit ${limit} reached — more matches exist; raise 'limit')` : ""}`];
-    const warn = addedFilterWarnings(stats, filter);
-    if (warn) lines.push(warn);
-    if (items.length > 0) lines.push("", items.map(formatItemSummary).join("\n\n"));
-    sections.push(lines.join("\n"));
-  }
-  if (errors.length > 0) {
-    sections.push(`⚠️ Some libraries could not be listed:\n${errors.map((e) => `- ${e}`).join("\n")}`);
-  }
-  return sections.join("\n\n");
-}
-
 // library_id/library_type deliberately stay untightened here (no .min(1),
 // no cross-field .refine()): inputSchema is a flat map of independent Zod
 // fields, not a single z.object(...) that could express "library_type
@@ -1471,13 +1431,6 @@ const CREATOR_ROLE_ORDER = [
   "author", "editor", "seriesEditor", "translator", "contributor",
   "bookAuthor", "reviewedAuthor",
 ];
-
-const CREATOR_ROLE_LABELS = {
-  author: "Authors", editor: "Editors", seriesEditor: "Series Editors",
-  translator: "Translators", contributor: "Contributors",
-  bookAuthor: "Book Authors", reviewedAuthor: "Reviewed Authors",
-  unknown: "Unspecified Role",
-};
 
 function assertCreatorsArg(creators, fnName) {
   if (creators != null && !Array.isArray(creators)) {
@@ -1566,68 +1519,330 @@ function creatorFields(creators) {
   return fields;
 }
 
-/**
- * @returns {string[]} One already-labelled line per role that has at least
- *   one creator. Never empty: an item with no creators returns
- *   ["Authors: (none on record)"], so callers never need a length check
- *   before iterating.
- */
-function formatCreatorLines(creators) {
-  const lines = Object.entries(creatorFields(creators))
-    .filter(([, value]) => value !== "")
-    .map(([role, value]) => `${CREATOR_ROLE_LABELS[role] || role}: ${value}`);
-  return lines.length > 0 ? lines : ["Authors: (none on record)"];
+// ---------------------------------------------------------------------------
+// JSON output
+//
+// Every record-returning tool answers with one compact JSON object (no
+// indentation). Field names are Zotero's technical names exactly as in its
+// API (e.g. "publicationTitle", "DOI") — no translated labels; use
+// list_item_fields with a locale to look those up when needed.
+//
+// Three levels for items (search_items, list_items_by_added, item_metadata):
+//   detail "summary"  quick overview: key, library, type, title, creators by
+//                     role, date, source, DOI, abstract excerpt, tags, added.
+//   detail "all"      no names listed anywhere: loops over everything Zotero
+//                     returns for the item — every non-empty data field (in
+//                     Zotero's order) and every non-empty meta property —
+//                     plus creators by role, tags and who added it.
+//   fields [...]      any names, matched per item against what that item
+//                     actually has: computed names first (creators, tags,
+//                     addedBy), then data fields, then meta properties. The
+//                     value, null if the item has the property but it's
+//                     empty, and the name under "notInType" if the item has
+//                     no such property (Zotero only returns data fields valid
+//                     for the type, empty ones as ""). A name found in none of
+//                     the returned items is reported in "notes", with a hint
+//                     for wrong capitalisation.
+// Hints and warnings go into a "notes" array; per-library failures into
+// "errors".
+// ---------------------------------------------------------------------------
+
+// Data keys that aren't item content (identity/versioning) or that are
+// shown reshaped (creators by role, tags as plain names).
+const RESHAPED_DATA_KEYS = new Set(["key", "version", "itemType", "creators", "tags"]);
+
+// Where an item was published, first non-empty wins (summary "source").
+const SOURCE_FIELDS = [
+  "publicationTitle", "bookTitle", "proceedingsTitle", "websiteTitle", "blogTitle",
+  "forumTitle", "encyclopediaTitle", "dictionaryTitle", "programTitle",
+];
+
+function jsonResult(obj) {
+  return { content: [{ type: "text", text: JSON.stringify(obj) }] };
 }
 
-function libraryTag(item) {
-  const lib = item._library;
-  if (!lib) return "";
-  const label = lib.name || `${lib.type}/${lib.id}`;
-  return ` | **Library**: ${label}`;
+function isFilled(v) {
+  if (v === undefined || v === null || v === "") return false;
+  if (Array.isArray(v)) return v.length > 0;
+  if (typeof v === "object") return Object.keys(v).length > 0;
+  return true;
 }
 
-function formatItemSummary(item) {
-  const d = item.data;
-  const lines = [`## ${d.title || d.filename || "Untitled"}`];
-  lines.push(
-    `**Type**: ${d.itemType} | **Date**: ${d.date || ""} | **Key**: \`${item.key}\`${libraryTag(item)}`
-  );
-  const authorNames = creatorsOfType(d.creators, "author");
-  lines.push(`**Authors**: ${authorNames.length > 0 ? authorNames.join("; ") : "(none on record)"}`);
-  if (d.dateAdded) lines.push(`**Added**: ${d.dateAdded} by ${formatAddedBy(resolveAddedBy(item))}`);
-  if (d.publicationTitle) lines.push(`**Source**: ${d.publicationTitle}`);
+// {type: "group"|"user", id, name?} — the ID form is what zotero:// links use.
+function libraryRef(lib) {
+  if (!lib) return null;
+  const ref = { type: lib.type === "groups" || lib.type === "group" ? "group" : "user", id: String(lib.id) };
+  if (lib.name) ref.name = lib.name;
+  return ref;
+}
+
+function userRef(u) {
+  if (!u || typeof u !== "object") return null;
+  const ref = {};
+  if (u.id !== undefined && u.id !== null) ref.id = String(u.id);
+  if (u.username) ref.username = u.username;
+  if (u.name) ref.name = u.name;
+  return Object.keys(ref).length ? ref : null;
+}
+
+// Who added the item: from meta.createdByUser, or the key owner for My
+// Library; null if Zotero doesn't say.
+function addedByRef(item) {
+  const info = resolveAddedBy(item);
+  if (info.source === "unknown") return null;
+  const ref = userRef(info);
+  if (ref && info.source === "libraryOwner") ref.libraryOwner = true;
+  return ref;
+}
+
+// {author: ["Last, First", …], editor: [...], …} — only roles that occur.
+function creatorsByRole(creators) {
+  const out = {};
+  for (const [role, names] of extractCreatorsByType(creators)) out[role] = names;
+  return out;
+}
+
+function tagsOf(d, { splitAutomatic = false } = {}) {
+  const tags = Array.isArray(d.tags) ? d.tags : [];
+  if (!splitAutomatic) return tags.map((t) => t.tag);
+  return {
+    manual: tags.filter((t) => t.type !== 1).map((t) => t.tag),
+    automatic: tags.filter((t) => t.type === 1).map((t) => t.tag),
+  };
+}
+
+// Names that don't exist as such in Zotero's data and are computed here.
+const COMPUTED_FIELDS = {
+  creators: (item) => creatorsByRole((item.data || {}).creators),
+  tags: (item) => tagsOf(item.data || {}),
+  addedBy: (item) => addedByRef(item),
+};
+
+// Looks one name up in one item: computed name, then data field, then meta
+// property. { found: true, value } or { found: false }.
+function lookupProperty(item, name) {
+  const d = item.data || {};
+  const meta = item.meta || {};
+  if (Object.prototype.hasOwnProperty.call(COMPUTED_FIELDS, name)) return { found: true, value: COMPUTED_FIELDS[name](item) };
+  if (Object.prototype.hasOwnProperty.call(d, name)) return { found: true, value: d[name] };
+  if (Object.prototype.hasOwnProperty.call(meta, name)) return { found: true, value: meta[name] };
+  return { found: false };
+}
+
+// Every name lookupProperty can resolve for this item.
+function propertyNames(item) {
+  return [...Object.keys(COMPUTED_FIELDS), ...Object.keys(item.data || {}), ...Object.keys(item.meta || {})];
+}
+
+function itemHead(item) {
+  const d = item.data || {};
+  const head = { key: item.key, library: libraryRef(item._library), itemType: d.itemType };
+  const title = d.title || d.filename;
+  if (title) head.title = title;
+  return head;
+}
+
+function itemSummaryJson(item) {
+  const d = item.data || {};
+  const meta = item.meta || {};
+  const out = itemHead(item);
+  const creators = creatorsByRole(d.creators);
+  if (isFilled(creators)) out.creators = creators;
+  if (d.date) out.date = d.date;
+  const src = SOURCE_FIELDS.find((f) => isFilled(d[f]));
+  if (src) out.source = { field: src, value: d[src] };
+  if (d.DOI) out.DOI = d.DOI;
   if (d.abstractNote) {
-    lines.push(`\n${d.abstractNote.slice(0, 300)}${d.abstractNote.length > 300 ? "..." : ""}`);
+    out.abstractNote = d.abstractNote.slice(0, 300);
+    if (d.abstractNote.length > 300) out.abstractTruncated = true;
   }
-  if (d.tags && d.tags.length > 0) {
-    lines.push(`\n**Tags**: ${d.tags.map((t) => `\`${t.tag}\``).join(" ")}`);
-  }
-  return lines.join("\n");
+  const tags = tagsOf(d);
+  if (tags.length) out.tags = tags;
+  if (d.dateAdded) out.dateAdded = d.dateAdded;
+  const by = addedByRef(item);
+  if (by) out.addedBy = by;
+  if (typeof meta.numChildren === "number") out.numChildren = meta.numChildren;
+  return out;
 }
 
-function formatItemMetadata(item) {
-  const d = item.data;
-  const lines = [`## ${d.title || d.filename || "Untitled"}`];
-  lines.push(`Item Key: \`${item.key}\`${libraryTag(item)}`);
-  lines.push(`Type: ${d.itemType}`);
-  lines.push(`Date: ${d.date || "No date"}`);
-  if (d.dateAdded) lines.push(`Added: ${d.dateAdded} by ${formatAddedBy(resolveAddedBy(item))}`);
-  for (const line of formatCreatorLines(d.creators)) lines.push(line);
-  if (d.publicationTitle) lines.push(`Source: ${d.publicationTitle}`);
-  if (d.abstractNote) lines.push(`\nAbstract: ${d.abstractNote}`);
-
-  const identifiers = [];
-  if (d.url) identifiers.push(`URL: ${d.url}`);
-  if (d.DOI) identifiers.push(`DOI: ${d.DOI}`);
-  if (d.ISBN) identifiers.push(`ISBN: ${d.ISBN}`);
-  if (identifiers.length > 0) lines.push(`\n### Identifiers\n${identifiers.join("\n")}`);
-
-  if (d.tags && d.tags.length > 0) lines.push(`\n### Tags\n${d.tags.map((t) => t.tag).join(", ")}`);
-  if (typeof d.numChildren === "number") {
-    lines.push(`\n### Additional Information\nNumber of notes/attachments: ${d.numChildren}`);
+// No property names needed: everything non-empty that Zotero returns.
+function itemAllJson(item) {
+  const d = item.data || {};
+  const out = itemHead(item);
+  delete out.title; // it's in fields, in Zotero's order
+  const fields = {};
+  for (const [k, v] of Object.entries(d)) {
+    if (!RESHAPED_DATA_KEYS.has(k) && isFilled(v)) fields[k] = v;
   }
-  return lines.join("\n");
+  out.fields = fields;
+  const creators = creatorsByRole(d.creators);
+  if (isFilled(creators)) out.creators = creators;
+  const tags = tagsOf(d, { splitAutomatic: true });
+  if (tags.manual.length) out.tags = tags.manual;
+  if (tags.automatic.length) out.automaticTags = tags.automatic;
+  const by = addedByRef(item);
+  if (by) out.addedBy = by;
+  const meta = {};
+  for (const [k, v] of Object.entries(item.meta || {})) {
+    if (isFilled(v) || typeof v === "number") meta[k] = v;
+  }
+  if (isFilled(meta)) out.meta = meta;
+  return out;
 }
+
+function itemFieldsJson(item, fields) {
+  const out = itemHead(item);
+  const values = {};
+  const notInType = [];
+  for (const f of fields) {
+    const r = lookupProperty(item, f);
+    if (!r.found) notInType.push(f);
+    else values[f] = isFilled(r.value) || typeof r.value === "number" || typeof r.value === "boolean" ? r.value : null;
+  }
+  out.fields = values;
+  if (notInType.length) out.notInType = notInType;
+  return out;
+}
+
+// One item in the requested shape.
+function itemJson(item, { detail = "summary", fields = null } = {}) {
+  if (fields) return itemFieldsJson(item, fields);
+  return detail === "all" ? itemAllJson(item) : itemSummaryJson(item);
+}
+
+// Trims and de-duplicates a `fields` request. Names aren't checked against
+// any list: each is matched against what the items actually have.
+function normalizeFieldList(fields) {
+  if (fields === undefined || fields === null) return null;
+  if (!Array.isArray(fields) || fields.length === 0) throw new Error("'fields' must be a non-empty list of property names if provided.");
+  const list = [...new Set(fields.map((f) => String(f).trim()).filter(Boolean))];
+  if (list.length === 0) throw new Error("'fields' must contain at least one non-empty property name.");
+  return list;
+}
+
+// Notes for requested names that none of the returned items has — with a
+// hint when only the capitalisation differs (e.g. "doi" -> "DOI").
+function missingFieldNotes(fields, items) {
+  if (!fields || items.length === 0) return [];
+  const available = new Set(items.flatMap(propertyNames));
+  const notes = [];
+  for (const f of fields) {
+    if (available.has(f)) continue;
+    const match = [...available].find((v) => v.toLowerCase() === f.toLowerCase());
+    notes.push(
+      match
+        ? `⚠️ '${f}' exists in none of the returned items — did you mean '${match}'?`
+        : `⚠️ '${f}' exists in none of the returned items (list_item_fields shows Zotero's field names).`
+    );
+  }
+  return notes;
+}
+
+// Zotero's schema endpoints (field and type names) — not tied to a library.
+async function schemaFetch(pathAndQuery) {
+  const url = `${BASE_URL}${pathAndQuery}`;
+  const headers = { Accept: "application/json" };
+  if (!USE_LOCAL && API_KEY) headers["Zotero-API-Key"] = API_KEY;
+  const res = await zoteroFetch(url, { headers });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw buildApiError(url, res.status, res.statusText, body);
+  }
+  return res.json();
+}
+
+// One annotation as a record. "page" is the printed page label (journal
+// pagination, e.g. "345" or "iv"); "position" the physical page in the PDF
+// file, counted from 0. Absent values are left out.
+function annotationJson(item) {
+  const d = item.data || {};
+  const out = { key: item.key };
+  const put = (k, v) => {
+    if (isFilled(v) || typeof v === "number") out[k] = v;
+  };
+  put("type", d.annotationType);
+  put("page", d.annotationPageLabel);
+  put("position", annotationPositionIndex(d));
+  put("color", d.annotationColor);
+  put("text", d.annotationText);
+  put("comment", d.annotationComment);
+  put("tags", tagsOf(d));
+  put("dateAdded", d.dateAdded);
+  put("addedBy", userRef(item.meta && item.meta.createdByUser));
+  return out;
+}
+
+function childJson(item) {
+  const d = item.data || {};
+  const out = { key: item.key, itemType: d.itemType };
+  const put = (k, v) => {
+    if (isFilled(v)) out[k] = v;
+  };
+  put("title", d.title);
+  put("contentType", d.contentType);
+  put("filename", d.filename);
+  put("linkMode", d.linkMode);
+  put("annotationType", d.annotationType);
+  if (d.note) out.notePreview = d.note.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+  return out;
+}
+
+// Plain-text hint lines (with their leading emoji) -> notes entries.
+function toNotes(text) {
+  return String(text || "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+}
+
+function filterJson(filter) {
+  if (!filter) return null;
+  const out = {};
+  if (filter.afterMs !== null) out.addedAfter = new Date(filter.afterMs).toISOString();
+  if (filter.beforeMs !== null) out.addedBefore = new Date(filter.beforeMs).toISOString();
+  if (filter.addedBy !== null) out.addedBy = filter.addedBy;
+  return out;
+}
+
+function listByAddedJson({ libraries, errors }, filter, { detail = "summary", fields = null, limit } = {}) {
+  const out = {
+    filter: filterJson(filter) || {},
+    order: "newest added first",
+    libraries: libraries.map(({ library, items, stats, hitLimit }) => {
+      const lib = { library: libraryRef(library), count: items.length, limitReached: Boolean(hitLimit), items: items.map((it) => itemJson(it, { detail, fields })) };
+      const notes = toNotes(addedFilterWarnings(stats, filter));
+      if (hitLimit) notes.push(`⚠️ Limit of ${limit} reached — more matches exist; raise 'limit'.`);
+      if (notes.length) lib.notes = notes;
+      return lib;
+    }),
+  };
+  if (errors && errors.length) out.errors = errors;
+  return out;
+}
+
+// Shared input parameters for the three item tools.
+const outputParams = {
+  detail: z
+    .enum(["summary", "all"])
+    .optional()
+    .describe(
+      "'summary': quick overview per item (key, library, type, title, creators by role, date, source, DOI, " +
+        "abstract excerpt, tags, added, child count). 'all': everything non-empty Zotero returns for the item — " +
+        "all data fields and meta properties — plus creators by role, tags and who added it. Ignored when " +
+        "'fields' is given."
+    ),
+  fields: z
+    .array(z.string().trim().min(1))
+    .min(1)
+    .optional()
+    .describe(
+      "Only these properties, any names (e.g. ['volume','pages','DOI','numChildren']). Matched per item " +
+        "against what that item actually has: computed names (creators by role, tags, addedBy), then Zotero's " +
+        "data fields, then its meta properties (e.g. numChildren, parsedDate, creatorSummary). Per item: the " +
+        "value, null if present but empty, 'notInType' if the item has no such property. Names found in none " +
+        "of the items are reported in 'notes'. list_item_fields shows Zotero's field names."
+    ),
+};
 
 // ---------------------------------------------------------------------------
 // Server + tools
@@ -1654,25 +1869,15 @@ defineTool(
       "Discover which libraries this API key can access: the personal 'My Library' " +
       "and every group (e.g. DarTwin) the key has permission to read. Useful for " +
       "reference, though other tools no longer require a library_id at all — they " +
-      "check every accessible library automatically by default.",
+      "check every accessible library automatically by default. Returns JSON: " +
+      "{mode, libraries: [{type, id, name}]}.",
     inputSchema: {},
   },
   async () => {
-    if (USE_LOCAL) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: "Local mode only ever exposes the single library currently open in Zotero.",
-          },
-        ],
-      };
-    }
     const libs = await getAccessibleLibraries();
-    const text = libs
-      .map((l) => `- **${l.name}**\n  library_type: ${l.type === "groups" ? "group" : "user"}\n  library_id: ${l.id}`)
-      .join("\n");
-    return { content: [{ type: "text", text }] };
+    const out = { mode: USE_LOCAL ? "local" : "web", libraries: libs.map(libraryRef) };
+    if (USE_LOCAL) out.notes = ["Local mode only exposes the library currently open in the Zotero app."];
+    return jsonResult(out);
   }
 );
 
@@ -1702,7 +1907,8 @@ defineTool(
       "indexed. Set check_library_coverage to true to actually verify this across the " +
       "searched scope (same as audit_index_coverage): items with no attachment, " +
       "attachments with no full-text index, and attachments only partially indexed — " +
-      "all three checked by default, each can be turned off explicitly.",
+      "all three checked by default, each can be turned off explicitly. Returns JSON: " +
+      "{query, qmode, count, items, notes, errors, coverageReport?}; item shape per 'detail' / 'fields'.",
     inputSchema: {
       query: z.string().trim().min(1).describe("Search text (non-empty)"),
       qmode: z
@@ -1748,6 +1954,7 @@ defineTool(
             "partial one. Default: true. Set to false for the complete picture instead of just a yes/no."
         ),
       ...addedFilterParams,
+      ...outputParams,
       ...libraryParams,
     },
   },
@@ -1756,6 +1963,8 @@ defineTool(
     qmode,
     tag,
     limit,
+    detail,
+    fields,
     added_after,
     added_before,
     added_by,
@@ -1790,27 +1999,31 @@ defineTool(
       params.set("direction", "desc");
     }
 
+    const fieldList = normalizeFieldList(fields);
     const { items: rawItems, errors } = await searchAcrossLibraries(params.toString(), library_type, library_id);
     const { items, stats: addedStats } = filterItemsByAdded(rawItems, addedFilter);
 
-    let addedNote = "";
+    const notes = [];
     if (addedFilter) {
-      const warn = addedFilterWarnings(addedStats, addedFilter);
-      addedNote =
-        `\n\nℹ️ Filter (${describeAddedFilter(addedFilter)}) was applied to the ${rawItems.length} text match(es) ` +
-        `Zotero returned (at most ${resolvedLimit} per library, newest-added first); ${items.length} passed.` +
-        (anyLibraryHitLimit(rawItems, resolvedLimit)
-          ? ` Some libraries returned a full page, so older matches may exist beyond 'limit' — raise it, or use list_items_by_added.`
-          : "") +
-        (warn ? `\n${warn}` : "");
+      notes.push(
+        `ℹ️ Filter (${describeAddedFilter(addedFilter)}) was applied to the ${rawItems.length} text match(es) ` +
+          `Zotero returned (at most ${resolvedLimit} per library, newest-added first); ${items.length} passed.` +
+          (anyLibraryHitLimit(rawItems, resolvedLimit)
+            ? " Some libraries returned a full page, so older matches may exist beyond 'limit' — raise it, or use list_items_by_added."
+            : "")
+      );
+      notes.push(...toNotes(addedFilterWarnings(addedStats, addedFilter)));
     }
+    if (fields && detail) notes.push("ℹ️ 'fields' given — 'detail' was ignored.");
+    notes.push(...missingFieldNotes(fieldList, items));
 
-    let errorNote = "";
-    if (errors.length > 0) {
-      errorNote = `\n\n⚠️ Some libraries could not be searched:\n${errors.map((e) => `- ${e}`).join("\n")}`;
-    }
-
-    let coverageNote = "";
+    const out = {
+      query: q,
+      qmode: resolvedQmode,
+      ...(addedFilter ? { filter: filterJson(addedFilter) } : {}),
+      count: items.length,
+      items: items.map((it) => itemJson(it, { detail: detail || "summary", fields: fieldList })),
+    };
     if (check_library_coverage) {
       const opts = {
         checkNoAttachment: check_no_attachment !== false,
@@ -1819,26 +2032,13 @@ defineTool(
         stopAtFirstPartial: stop_at_first_partial !== false,
       };
       const completeness = await auditLibraryCompleteness(library_type, library_id, opts);
-      coverageNote = `\n\n---\n## Library-wide completeness (independent of this search's matches)\n\n${formatCompletenessReport(completeness, opts)}`;
+      out.coverageReport = formatCompletenessReport(completeness, opts);
     } else {
-      coverageNote = coverageNotCheckedReminder(resolvedQmode);
+      notes.push(...toNotes(coverageNotCheckedReminder(resolvedQmode)));
     }
-
-    if (items.length === 0) {
-      return {
-        content: [
-          { type: "text", text: `No items found matching your query: '${q}'${addedNote}${errorNote}${coverageNote}` },
-        ],
-      };
-    }
-    const text =
-      `# Search Results for: '${q}'\n\nFound ${items.length} items.\n\n` +
-      `Use item keys with item_metadata, item_fulltext, or get_annotations for more details.\n\n` +
-      items.map(formatItemSummary).join("\n\n") +
-      addedNote +
-      errorNote +
-      coverageNote;
-    return { content: [{ type: "text", text }] };
+    if (notes.length) out.notes = notes;
+    if (errors.length) out.errors = errors;
+    return jsonResult(out);
   }
 );
 
@@ -1847,18 +2047,26 @@ defineTool(
   {
     title: "Get item metadata",
     description:
-      "Get full metadata (title, authors, date, identifiers, tags) for a specific " +
-      "Zotero item. By default checks every accessible library until it finds the " +
-      "item; pass library_id to skip straight to one library.",
+      "Get the metadata of one Zotero item. Default detail 'all': every non-empty field " +
+      "Zotero stores for it (volume, pages, publisher, ISSN, extra, …), creators by role, " +
+      "tags, collections, relations, added/modified and child count. Or 'summary', or " +
+      "only chosen 'fields'. By default checks every accessible library until it finds " +
+      "the item; pass library_id to skip straight to one library. Returns JSON: {item}.",
     inputSchema: {
       item_key: z.string().trim().min(1).describe("The Zotero item key (non-empty)"),
+      ...outputParams,
       ...libraryParams,
     },
   },
-  async ({ item_key, library_type, library_id }) => {
+  async ({ item_key, detail, fields, library_type, library_id }) => {
     const key = requireNonBlank(item_key, "item_key");
+    const fieldList = normalizeFieldList(fields);
     const { data, library } = await fetchAcrossLibraries(`/items/${encodeURIComponent(key)}?format=json`, library_type, library_id);
-    return { content: [{ type: "text", text: formatItemMetadata({ ...data, _library: library }) }] };
+    const item = { ...data, _library: library };
+    const out = { item: itemJson(item, { detail: detail || "all", fields: fieldList }) };
+    const notes = [...(fields && detail ? ["ℹ️ 'fields' given — 'detail' was ignored."] : []), ...missingFieldNotes(fieldList, [item])];
+    if (notes.length) out.notes = notes;
+    return jsonResult(out);
   }
 );
 
@@ -1897,8 +2105,11 @@ defineTool(
       "accessible library. Counts the annotations first (Zotero's Total-Results header) and " +
       "then fetches all of them, 100 per request. If Zotero doesn't report a count, it fetches " +
       "at most max_annotations (default 500) and asks whether to continue if more may exist. " +
-      "Each annotation shows 'Page' (the printed page label, e.g. journal pagination) and " +
-      "'Position' (the physical page in the PDF file, counted from 0) when Zotero has them.",
+      "Returns JSON: {library, attachmentKey, status, notes, annotations}. Each annotation has " +
+      "key, type, 'page' (the printed page label, e.g. journal pagination), 'position' (the " +
+      "physical page in the PDF file, counted from 0), color, text, comment, tags, dateAdded — " +
+      "absent values are left out. Annotations are in document order. Read 'notes' first: " +
+      "they say whether the list is complete and, if not, how to continue.",
     inputSchema: {
       attachment_key: z.string().trim().min(1).describe("The Zotero item key of the PDF attachment, non-empty (e.g. 'QRVTK22D')"),
       start: z
@@ -1925,32 +2136,31 @@ defineTool(
       maxAnnotations: max_annotations === undefined ? DEFAULT_MAX_ANNOTATIONS : max_annotations,
     });
     const { annotations, library } = result;
-    const status = annotationFetchStatus(result, attachment_key.trim());
-
-    if (annotations.length === 0) {
-      return {
-        content: [
-          {
-            type: "text",
-            text:
-              `${status}\n\nNo annotations found for this attachment. Either it has none, or this key ` +
-              "belongs to something other than a PDF attachment (try get_children first).",
-          },
-        ],
-      };
-    }
-
     annotations.sort((a, b) => {
       const sa = a.data.annotationSortIndex || "";
       const sb = b.data.annotationSortIndex || "";
       return sa.localeCompare(sb);
     });
-
-    const formatted =
-      `${status}\n\nFound in library: ${library.name || `${library.type}/${library.id}`}\n\n` +
-      annotations.map(formatAnnotation).join("\n\n---\n\n");
-
-    return { content: [{ type: "text", text: formatted }] };
+    const status = {
+      complete: result.complete,
+      stopReason: result.stopReason,
+      fetched: annotations.length,
+      start: result.start,
+    };
+    if (result.total !== null) status.total = result.total;
+    if (result.nextStart !== null) status.nextStart = result.nextStart;
+    if (result.headerIssue) status.countIssue = result.headerIssue;
+    const out = {
+      library: libraryRef(library),
+      attachmentKey: attachment_key.trim(),
+      status,
+      notes: toNotes(annotationFetchStatus(result, attachment_key.trim())),
+      annotations: annotations.map(annotationJson),
+    };
+    if (annotations.length === 0) {
+      out.notes.push("ℹ️ No annotations: either there are none, or this key isn't a PDF attachment (try get_children first).");
+    }
+    return jsonResult(out);
   }
 );
 
@@ -1961,7 +2171,9 @@ defineTool(
     description:
       "List all child items (attachments, notes, annotations) of a given Zotero item " +
       "key. Useful for figuring out which key to pass to get_annotations. By default " +
-      "checks every accessible library.",
+      "checks every accessible library. Returns JSON: {library, parentKey, count, children: " +
+      "[{key, itemType, title?, contentType?, filename?, linkMode?, annotationType?, notePreview?}]}. " +
+      "At most 100 children are listed.",
     inputSchema: {
       item_key: z.string().trim().min(1).describe("The Zotero item key to inspect (non-empty)"),
       ...libraryParams,
@@ -1974,19 +2186,9 @@ defineTool(
       library_type,
       library_id
     );
-    if (children.length === 0) {
-      return { content: [{ type: "text", text: "This item has no children." }] };
-    }
-    const summary =
-      `Found in library: ${library.name || `${library.type}/${library.id}`}\n\n` +
-      children
-        .map((c) => {
-          const d = c.data;
-          const label = d.title || d.annotationType || d.note?.slice(0, 60) || "(untitled)";
-          return `${d.itemType} | key: ${c.key} | ${label}`;
-        })
-        .join("\n");
-    return { content: [{ type: "text", text: summary }] };
+    const out = { library: libraryRef(library), parentKey: key, count: children.length, children: children.map(childJson) };
+    if (children.length >= 100) out.notes = ["⚠️ Only the first 100 children are listed."];
+    return jsonResult(out);
   }
 );
 
@@ -2001,7 +2203,9 @@ defineTool(
       "dateAdded and stops as soon as it passes added_after; a user-only filter with no added_after scans " +
       "the whole library. By default checks every accessible library; pass library_id to scope to one. " +
       "Warnings are included whenever something could make the result incomplete (items without a " +
-      "dateAdded, 'added by' not reported by Zotero, the limit being reached).",
+      "dateAdded, 'added by' not reported by Zotero, the limit being reached). Returns JSON: " +
+      "{filter, libraries: [{library, count, limitReached, items, notes}], errors}; item shape per " +
+      "'detail' (default 'summary') / 'fields'.",
     inputSchema: {
       ...addedFilterParams,
       item_type: z
@@ -2022,13 +2226,15 @@ defineTool(
         .positive()
         .optional()
         .describe("Max matches to return per library (default: 25)."),
+      ...outputParams,
       ...libraryParams,
     },
   },
-  async ({ added_after, added_before, added_by, item_type, top_level_only, limit, library_type, library_id }) => {
+  async ({ added_after, added_before, added_by, item_type, top_level_only, limit, detail, fields, library_type, library_id }) => {
     const filter = resolveAddedFilter({ added_after, added_before, added_by });
     const resolvedLimit = limit === undefined ? 25 : resolveSearchLimit(limit);
     const itemType = typeof item_type === "string" && item_type.trim() !== "" ? item_type.trim() : undefined;
+    const fieldList = normalizeFieldList(fields);
     const result = await listItemsByAdded(filter, {
       library_type,
       library_id,
@@ -2036,7 +2242,60 @@ defineTool(
       topLevelOnly: top_level_only !== false,
       limit: resolvedLimit,
     });
-    return { content: [{ type: "text", text: formatListByAddedReport(result, filter, resolvedLimit) }] };
+    const out = listByAddedJson(result, filter, { detail: detail || "summary", fields: fieldList, limit: resolvedLimit });
+    const missing = missingFieldNotes(fieldList, result.libraries.flatMap((l) => l.items));
+    if (missing.length) out.notes = missing;
+    return jsonResult(out);
+  }
+);
+
+defineTool(
+  "list_item_fields",
+  {
+    title: "List Zotero item fields",
+    description:
+      "Which fields exist — to build a 'fields' request for search_items, list_items_by_added or " +
+      "item_metadata. Without item_type: all item types and all field names. With item_type: the fields " +
+      "and creator roles that type has, in Zotero's order. Names are Zotero's technical names; pass a " +
+      "locale (e.g. 'de-DE') to also get Zotero's display names in that language. Returns JSON.",
+    inputSchema: {
+      item_type: z.string().trim().min(1).optional().describe("A Zotero item type, e.g. 'journalArticle', 'book', 'standard'."),
+      locale: z
+        .string()
+        .trim()
+        .regex(/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/)
+        .optional()
+        .describe("Optional, e.g. 'de-DE': include Zotero's display names in that language."),
+    },
+  },
+  async ({ item_type, locale }) => {
+    const q = (extra) => {
+      const params = new URLSearchParams(extra);
+      if (locale) params.set("locale", locale);
+      const s = params.toString();
+      return s ? `?${s}` : "";
+    };
+    const shape = (list, key) => (locale ? list.map((e) => ({ [key]: e[key], localized: e.localized })) : list.map((e) => e[key]));
+    if (item_type) {
+      const [fieldsList, creatorTypes] = await Promise.all([
+        schemaFetch(`/itemTypeFields${q({ itemType: item_type })}`),
+        schemaFetch(`/itemTypeCreatorTypes${q({ itemType: item_type })}`),
+      ]);
+      return jsonResult({
+        itemType: item_type,
+        ...(locale ? { locale } : {}),
+        fields: shape(fieldsList, "field"),
+        creatorTypes: shape(creatorTypes, "creatorType"),
+        alsoAccepted: { computed: Object.keys(COMPUTED_FIELDS), meta: "any meta property Zotero returns, e.g. numChildren, parsedDate, creatorSummary" },
+      });
+    }
+    const [types, allFields] = await Promise.all([schemaFetch(`/itemTypes${q({})}`), schemaFetch(`/itemFields${q({})}`)]);
+    return jsonResult({
+      ...(locale ? { locale } : {}),
+      itemTypes: shape(types, "itemType"),
+      fields: shape(allFields, "field"),
+      alsoAccepted: { computed: Object.keys(COMPUTED_FIELDS), meta: "any meta property Zotero returns, e.g. numChildren, parsedDate, creatorSummary" },
+    });
   }
 );
 
@@ -2120,10 +2379,6 @@ export {
   extractCreatorsByType, 
   creatorsOfType, 
   creatorFields, 
-  formatCreatorLines,
-  formatItemSummary,
-  formatItemMetadata,
-  libraryTag,
   classifyIndexCompleteness,
   fetchIndexableAttachments,
   resolveTargetLibraries,
@@ -2137,24 +2392,33 @@ export {
   filterPartiallyIndexed,
   auditLibraryCompleteness,
   formatCompletenessReport,
+  itemJson,
+  itemSummaryJson,
+  itemAllJson,
+  itemFieldsJson,
+  normalizeFieldList,
+  missingFieldNotes,
+  lookupProperty,
+  annotationJson,
+  childJson,
+  libraryRef,
+  listByAddedJson,
+  schemaFetch,
   getKeyOwner,
   parseTotalResults,
   fetchAllAnnotations,
   annotationFetchStatus,
   annotationPositionIndex,
-  formatAnnotation,
   toolSchemas,
   parseDateBound,
   resolveAddedFilter,
   itemAddedMs,
   resolveAddedBy,
   addedByMatches,
-  formatAddedBy,
   filterItemsByAdded,
   addedFilterWarnings,
   listItemsByAddedInLibrary,
   listItemsByAdded,
   anyLibraryHitLimit,
   describeAddedFilter,
-  formatListByAddedReport,
 };

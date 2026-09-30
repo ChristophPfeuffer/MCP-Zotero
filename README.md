@@ -44,6 +44,38 @@ If Zotero can't be reached, tool errors say why (e.g. "the Zotero desktop app
 does not seem to be running", DNS, TLS or timeout problems) instead of
 Node's bare "fetch failed".
 
+## Output (JSON)
+
+`search_items`, `list_items_by_added`, `item_metadata`, `get_children`,
+`get_annotations`, `list_libraries` and `list_item_fields` answer with one
+compact JSON object. Keys are Zotero's technical field names (`publicationTitle`,
+`DOI`, …) — no translated labels. Hints and warnings are in `notes`, failures of
+single libraries in `errors`. Libraries are given as `{type, id, name?}`; the ID
+form (`groups/6606399`) is what `zotero://select/...` links use.
+`item_fulltext` (status line + raw text) and `audit_index_coverage` (report)
+stay plain text.
+
+Three levels for items (`search_items`, `list_items_by_added`, `item_metadata`):
+
+- `detail: "summary"` (default for search and list): key, library, type, title,
+  creators by role, date, source, DOI, abstract excerpt, tags, added (date/user),
+  number of child items.
+- `detail: "all"` (default for `item_metadata`): no names listed in the code —
+  everything non-empty Zotero returns for the item: all data fields (in Zotero's
+  order) and all meta properties, plus creators by role, tags (manual and
+  automatic separately) and who added it. New Zotero fields appear automatically.
+- `fields: ["volume", "pages", "DOI", "numChildren"]`: any names, matched per item
+  against what that item actually has — computed names first (`creators` by role,
+  `tags`, `addedBy`), then data fields, then meta properties (`numChildren`,
+  `parsedDate`, `creatorSummary`, …). Per item the value, `null` if the item has
+  the property but it's empty, and the name under `notInType` if it doesn't.
+  Names found in none of the returned items are reported in `notes`, with a hint
+  for wrong capitalisation (`doi` → `DOI`). No fixed list of allowed names.
+
+`list_item_fields` shows which fields exist (all, or per `item_type` with its
+creator roles). With `locale` (e.g. `de-DE`) it also returns Zotero's display
+names in that language.
+
 ## Filtering by date added / added by
 
 Zotero's API cannot filter on `dateAdded` or on who added an item server-side
