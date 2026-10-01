@@ -1,36 +1,38 @@
 @echo off
 setlocal EnableExtensions
 
-rem Double-click launcher for install.js on Windows - place this file in the
-rem same folder as install.js / index.js / package.json.
+rem Double-click launcher for the Zotero MCP installer (install.js) on
+rem Windows. Keep it in the same folder as install.js.
 rem
-rem 1) If node is on PATH: runs `node install.js` (unchanged behaviour).
-rem 2) If node is NOT found: looks up the newest release on nodejs.org,
-rem    downloads it into %LOCALAPPDATA%\zotero-mcp (no admin rights needed),
-rem    verifies the SHA-256 checksum, and uses it for this run.
-rem    Channel: LTS (default, the stable line recommended for most users) or
-rem    the newest "Current" release: set ZOTERO_NODE_CHANNEL=current.
-rem    An existing download in that folder is re-used; delete the folder to
-rem    fetch a newer version. The PowerShell code that does all this is
-rem    embedded at the end of this file, below the marker line.
-rem    Set ZOTERO_NO_NODE_DOWNLOAD=1 to disable the download.
-rem 3) Keeps the window open afterwards so you can read the output.
+rem 1) Uses Node.js from PATH if it is version 20 or newer.
+rem 2) Otherwise re-uses, or downloads, a private copy in
+rem      %LOCALAPPDATA%\node
+rem    shared by the Zotero MCP, Obsidian plugin and Obsidian bridge installers. Only the build
+rem    for this Windows machine is downloaded (newest LTS; set
+rem    MCP_NODE_CHANNEL=current for the newest "Current" release). The
+rem    SHA-256 checksum is verified before anything is unpacked. No admin
+rem    rights needed. Set MCP_NO_NODE_DOWNLOAD=1 to disable the download.
+rem    The PowerShell code that does this is embedded at the end of this file,
+rem    below the marker line.
+rem 3) Runs `node install.js` and keeps the window open so you can read it.
 
 cd /d "%~dp0"
+set "MIN_NODE=20"
 
-where node >nul 2>nul
+call :nodeok
 if not errorlevel 1 goto run
+if defined NODE_MAJOR echo Node.js on PATH is version %NODE_MAJOR%; this installer needs 20 or newer.
 
-if "%ZOTERO_NO_NODE_DOWNLOAD%"=="1" goto nonode
+if "%MCP_NO_NODE_DOWNLOAD%"=="1" goto nonode
 
 echo.
-echo Node.js not found. Downloading it from nodejs.org into
-echo   %LOCALAPPDATA%\zotero-mcp
-echo ^(no admin rights needed; set ZOTERO_NO_NODE_DOWNLOAD=1 to skip this^)
+echo Setting up Node.js 20+ in
+echo   %LOCALAPPDATA%\node
+echo ^(no admin rights needed; set MCP_NO_NODE_DOWNLOAD=1 to skip this^)
 echo.
 
 set "ZM_SELF=%~f0"
-set "ZM_RESULT=%TEMP%\zotero-mcp-node-dirname.txt"
+set "ZM_RESULT=%TEMP%\mcp-node-dirname-%RANDOM%.txt"
 if exist "%ZM_RESULT%" del "%ZM_RESULT%"
 
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$s = [IO.File]::ReadAllText($env:ZM_SELF); $i = $s.IndexOf('#'+'#PS-BEGIN'); Invoke-Expression $s.Substring($i)"
@@ -41,16 +43,26 @@ set "NODE_DIRNAME="
 set /p NODE_DIRNAME=<"%ZM_RESULT%"
 del "%ZM_RESULT%" >nul 2>nul
 if "%NODE_DIRNAME%"=="" goto dlfail
-if not exist "%LOCALAPPDATA%\zotero-mcp\%NODE_DIRNAME%\node.exe" goto dlfail
+if not exist "%LOCALAPPDATA%\node\%NODE_DIRNAME%\node.exe" goto dlfail
 
-set "PATH=%LOCALAPPDATA%\zotero-mcp\%NODE_DIRNAME%;%PATH%"
+set "PATH=%LOCALAPPDATA%\node\%NODE_DIRNAME%;%PATH%"
+call :nodeok
+if errorlevel 1 goto dlfail
 goto run
+
+:nodeok
+rem Sets NODE_MAJOR from `node -v` (e.g. v24.1.0 -> 24); errorlevel 0 if >= MIN_NODE.
+set "NODE_MAJOR="
+for /f "tokens=1 delims=v." %%a in ('node -v 2^>nul') do set "NODE_MAJOR=%%a"
+if not defined NODE_MAJOR exit /b 1
+if %NODE_MAJOR% GEQ %MIN_NODE% exit /b 0
+exit /b 1
 
 :nonode
 echo.
-echo Node.js not found.
+echo Node.js 20 or newer not found.
 echo.
-echo Install Node.js ^(version 20 or newer recommended^) from:
+echo Install Node.js ^(version 20 or newer^) from:
 echo   https://nodejs.org
 echo.
 echo Then run this file again.
@@ -60,7 +72,7 @@ goto fail
 echo.
 echo Could not set up Node.js automatically.
 echo.
-echo Install Node.js ^(version 20 or newer recommended^) from:
+echo Install Node.js ^(version 20 or newer^) from:
 echo   https://nodejs.org
 echo.
 echo Then run this file again.
@@ -73,11 +85,15 @@ pause >nul
 exit /b 1
 
 :run
-node install.js
+echo Using Node.js %NODE_MAJOR% from:
+where node
+echo.
+node install.js %*
 set "RC=%errorlevel%"
 
 echo.
-echo Done. Press any key to close.
+if "%RC%"=="0" (echo Done.) else (echo Installer exited with status %RC%.)
+echo Press any key to close.
 pause >nul
 exit /b %RC%
 
@@ -99,13 +115,14 @@ function Get-Text($resp) {
 
 try {
     $base = 'https://nodejs.org/download/release'
-    $root = Join-Path $env:LOCALAPPDATA 'zotero-mcp'
+    $root = Join-Path $env:LOCALAPPDATA 'node'
+    $minMajor = [int]$env:MIN_NODE
 
-    $channel = $env:ZOTERO_NODE_CHANNEL
+    $channel = $env:MCP_NODE_CHANNEL
     if (-not $channel) { $channel = 'lts' }
     $channel = $channel.ToLower()
     if ($channel -ne 'lts' -and $channel -ne 'current') {
-        throw ('ZOTERO_NODE_CHANNEL must be lts or current (got: ' + $channel + ')')
+        throw ('MCP_NODE_CHANNEL must be lts or current (got: ' + $channel + ')')
     }
 
     $arch = $env:PROCESSOR_ARCHITEW6432
@@ -115,10 +132,11 @@ try {
     elseif ($arch -eq 'x86') { $plat = 'win-x86' }
     else { throw ('Unsupported CPU architecture: ' + $arch) }
 
-    # Re-use a copy downloaded by an earlier run (any major line, newest version wins).
+    # Re-use a copy downloaded by an earlier run of either installer (newest
+    # version wins; only versions that meet this installer's minimum).
     $dirName = $null
     $existing = @(Get-ChildItem -LiteralPath $root -Directory -Filter ('node-v*-' + $plat) -ErrorAction SilentlyContinue |
-        Where-Object { (Test-Path -LiteralPath (Join-Path $_.FullName 'node.exe')) -and ($_.Name -match '^node-v\d+\.\d+\.\d+-') } |
+        Where-Object { (Test-Path -LiteralPath (Join-Path $_.FullName 'node.exe')) -and ($_.Name -match '^node-v(\d+)\.\d+\.\d+-') -and ([int]$Matches[1] -ge $minMajor) } |
         Sort-Object { [version]($_.Name -replace '^node-v(\d+\.\d+\.\d+)-.*$', '$1') } -Descending)
     if ($existing.Count -gt 0) {
         $dirName = $existing[0].Name
@@ -128,7 +146,7 @@ try {
         # Windows PowerShell 5.1 defaults to old TLS versions; nodejs.org needs TLS 1.2.
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-        $tmp = Join-Path ([IO.Path]::GetTempPath()) ('zotero-node-' + [Guid]::NewGuid().ToString('N'))
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) ('mcp-node-' + [Guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $tmp | Out-Null
 
         # index.tab: tab-separated, newest version first. Columns:
@@ -150,6 +168,7 @@ try {
             break
         }
         if (-not $ver) { throw ('No ' + $channel + ' release with a ' + $plat + ' zip found in the release index.') }
+        if ([int]($ver -replace '^v(\d+)\..*$', '$1') -lt $minMajor) { throw ('Newest ' + $channel + ' release ' + $ver + ' is older than the required Node.js ' + $minMajor + '.') }
         Write-Host ('Newest ' + $channel + ' release for ' + $plat + ': ' + $ver)
 
         $dirUrl = $base + '/' + $ver
@@ -188,7 +207,7 @@ try {
         Write-Host ('Installed: ' + $dest)
     }
 
-    # Hand the (ASCII-only) folder name back to install.cmd.
+    # Hand the (ASCII-only) folder name back to the launcher.
     [IO.File]::WriteAllText($env:ZM_RESULT, $dirName)
     $code = 0
 }

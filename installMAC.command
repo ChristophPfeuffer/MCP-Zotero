@@ -1,25 +1,25 @@
 #!/bin/bash
 
-# Double-click launcher for install.js on macOS - place this file in the same
-# folder as install.js / index.js / package.json.
+# Double-click launcher for the Zotero MCP installer (install.js) on macOS.
+# Keep it in the same folder as install.js.
 #
-# 1) Finds a Node.js binary (PATH, Homebrew, nvm, or a copy previously
-#    downloaded by this script).
-# 2) If none is found, looks up the newest release on nodejs.org, downloads it
-#    into ~/.zotero-mcp (no admin rights, no shell profile changes, no git),
-#    verifies the SHA-256 checksum, and uses it for this run.
-#    Channel: LTS (default, the stable line recommended for most users) or
-#    the newest "Current" release: set ZOTERO_NODE_CHANNEL=current.
-#    An existing download in ~/.zotero-mcp is re-used; delete that folder
-#    to fetch a newer version. Set ZOTERO_NO_NODE_DOWNLOAD=1 to disable.
-# 3) Runs `node install.js` and keeps the window open so you can read the output.
+# 1) Uses a Node.js 20+ from PATH, Homebrew or nvm if there is one.
+# 2) Otherwise re-uses, or downloads, a private copy in
+#      ~/Library/Application Support/node
+#    shared by the Zotero MCP, Obsidian plugin and Obsidian bridge installers. Only the build for
+#    this Mac's CPU is downloaded (newest LTS; MCP_NODE_CHANNEL=current for
+#    the newest "Current" release). The SHA-256 checksum is verified before
+#    anything is unpacked. No admin rights, no shell profile changes.
+#    Set MCP_NO_NODE_DOWNLOAD=1 to disable the download.
+# 3) Runs `node install.js` and keeps the window open so you can read it.
 #
 # If double-clicking is blocked by macOS, open Terminal, type `bash `, drag this
 # file into the window and press Enter.
 
-NODE_CHANNEL="${ZOTERO_NODE_CHANNEL:-lts}"
+MIN_NODE=20
+NODE_CHANNEL="${MCP_NODE_CHANNEL:-lts}"
 NODE_BASE_URL="https://nodejs.org/download/release"
-NODE_HOME_DIR="$HOME/.zotero-mcp"
+NODE_HOME_DIR="$HOME/Library/Application Support/node"
 
 cd "$(dirname "$0")" || exit 1
 
@@ -39,9 +39,18 @@ node_arch() {
   esac
 }
 
-# Newest previously downloaded Node (any major line) for this CPU architecture.
+# True if `node` on the current PATH is at least MIN_NODE.
+node_ok() {
+  local major
+  command -v node >/dev/null 2>&1 || return 1
+  major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null)" || return 1
+  [ -n "$major" ] && [ "$major" -ge "$MIN_NODE" ]
+}
+
+# Newest previously downloaded Node for this CPU architecture (a copy either
+# installer put into $NODE_HOME_DIR), if it meets MIN_NODE.
 find_bootstrapped_node() {
-  local arch newest
+  local arch newest saved="$PATH"
   arch="$(node_arch)" || return 1
   [ -d "$NODE_HOME_DIR" ] || return 1
   newest="$(cd "$NODE_HOME_DIR" && ls -d node-v*-darwin-"$arch" 2>/dev/null \
@@ -49,22 +58,25 @@ find_bootstrapped_node() {
   if [ -n "$newest" ] && [ -x "$NODE_HOME_DIR/$newest/bin/node" ]; then
     PATH="$NODE_HOME_DIR/$newest/bin:$PATH"
     export PATH
-    return 0
+    node_ok && return 0
+    PATH="$saved"; export PATH
   fi
   return 1
 }
 
 find_node() {
+  local saved="$PATH"
   # 1) already on PATH
+  node_ok && return 0
   if command -v node >/dev/null 2>&1; then
-    return 0
+    echo "Node.js on PATH is $(node -v); this installer needs $MIN_NODE or newer."
   fi
   # 2) Homebrew (Apple Silicon, then Intel)
   for dir in /opt/homebrew/bin /usr/local/bin; do
     if [ -x "$dir/node" ]; then
-      PATH="$dir:$PATH"
-      export PATH
-      return 0
+      PATH="$dir:$saved"; export PATH
+      node_ok && return 0
+      PATH="$saved"; export PATH
     fi
   done
   # 3) nvm: load it, then use the default version
@@ -72,11 +84,10 @@ find_node() {
     # shellcheck disable=SC1091
     . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
     nvm use default >/dev/null 2>&1 || nvm use node >/dev/null 2>&1
-    if command -v node >/dev/null 2>&1; then
-      return 0
-    fi
+    node_ok && return 0
+    PATH="$saved"; export PATH
   fi
-  # 4) a copy downloaded by an earlier run of this script
+  # 4) a copy downloaded earlier by one of the installers
   find_bootstrapped_node
 }
 
@@ -112,15 +123,15 @@ bootstrap_node() {
   arch="$(node_arch)" || { echo "Unsupported CPU architecture: $(uname -m)"; return 1; }
   case "$NODE_CHANNEL" in
     lts|current) ;;
-    *) echo "ZOTERO_NODE_CHANNEL must be 'lts' or 'current' (got: $NODE_CHANNEL)"; return 1 ;;
+    *) echo "MCP_NODE_CHANNEL must be 'lts' or 'current' (got: $NODE_CHANNEL)"; return 1 ;;
   esac
 
-  echo "Node.js not found. Downloading the newest $NODE_CHANNEL release from nodejs.org into"
+  echo "No Node.js $MIN_NODE+ found. Downloading the newest $NODE_CHANNEL release from nodejs.org into"
   echo "  $NODE_HOME_DIR"
-  echo "(no admin rights needed; set ZOTERO_NO_NODE_DOWNLOAD=1 to skip this)"
+  echo "(no admin rights needed; set MCP_NO_NODE_DOWNLOAD=1 to skip this)"
   echo
 
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/zotero-node.XXXXXX")" || { echo "Could not create a temporary folder."; return 1; }
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/mcp-node.XXXXXX")" || { echo "Could not create a temporary folder."; return 1; }
 
   if ! curl -fsSL --retry 2 -o "$tmp/index.tab" "$NODE_BASE_URL/index.tab"; then
     echo "Download of the release index failed: $NODE_BASE_URL/index.tab"
@@ -187,17 +198,17 @@ bootstrap_node() {
 }
 
 if ! find_node; then
-  if [ "${ZOTERO_NO_NODE_DOWNLOAD:-}" = "1" ]; then
+  if [ "${MCP_NO_NODE_DOWNLOAD:-}" = "1" ]; then
     echo
-    echo "Node.js not found."
-    echo "Install Node.js (version 20 or newer recommended) from https://nodejs.org"
+    echo "Node.js $MIN_NODE or newer not found."
+    echo "Install Node.js (version $MIN_NODE or newer) from https://nodejs.org"
     echo "and run this file again."
     pause_and_exit 1
   fi
-  if ! bootstrap_node; then
+  if ! bootstrap_node || ! node_ok; then
     echo
     echo "Could not set up Node.js automatically."
-    echo "Install Node.js (version 20 or newer recommended) from https://nodejs.org"
+    echo "Install Node.js (version $MIN_NODE or newer) from https://nodejs.org"
     echo "and run this file again."
     pause_and_exit 1
   fi
@@ -206,7 +217,7 @@ fi
 echo "Using Node: $(command -v node) ($(node -v))"
 echo
 
-node install.js
+node install.js "$@"
 status=$?
 
 echo
