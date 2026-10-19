@@ -182,7 +182,7 @@ test("tools end to end: item_fulltext query/outline (JSON) and plain mode; get_d
     const bad = await client.callTool({ name: "item_fulltext", arguments: { item_key: "ATT1", query: "x", context: 0 } });
     assert.ok(bad.isError, "context below 1 is rejected");
 
-    const el = await client.callTool({ name: "get_document_element", arguments: { attachment_key: "ATT1", position: 0 } });
+    const el = await client.callTool({ name: "get_document_element", arguments: { attachment_key: "ATT1", page: "pos. 1" } });
     assert.ok(el.isError);
     assert.match(el.content[0].text, /No original file/);
   } finally {
@@ -422,4 +422,68 @@ test("item_fulltext with a book section key: reads the book, says how, and says 
   } finally {
     await client.close();
   }
+});
+
+// Several pages with a body line and an optional page number in the foot.
+function makePagedPdf(feet, bodies = null) {
+  const n = feet.length;
+  const objs = ["<< /Type /Catalog /Pages 2 0 R >>", null, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  const kids = [];
+  feet.forEach((foot, i) => {
+    const lines = [`BT /F1 10 Tf 60 700 Td (${bodies ? bodies[i] : `Body text of page ${i + 1} goes here.`}) Tj ET`];
+    if (foot) lines.push(`BT /F1 9 Tf 295 30 Td (${foot}) Tj ET`);
+    const stream = lines.join("\n");
+    objs.push(`<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`);
+    const contentNo = objs.length;
+    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentNo} 0 R >>`);
+    kids.push(`${objs.length} 0 R`);
+  });
+  objs[1] = `<< /Type /Pages /Kids [${kids.join(" ")}] /Count ${n} >>`;
+  let pdf = "%PDF-1.4\n";
+  const offsets = [];
+  objs.forEach((o, i) => {
+    offsets.push(Buffer.byteLength(pdf));
+    pdf += `${i + 1} 0 obj\n${o}\nendobj\n`;
+  });
+  const xref = Buffer.byteLength(pdf);
+  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}`;
+  pdf += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(pdf, "latin1");
+}
+
+test("real pdf.js: printed page numbers from the feet — roman front matter, arabic body, blind folios filled in", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+  const { buildPdfDocument, pageRef, resolvePages } = await import("./document.js");
+  const r = await E.readPdf(makePagedPdf([null, "ii", "iii", null, "2", "3", "4"]));
+  const doc = buildPdfDocument(r.pages, { pageLabels: r.pageLabels });
+  assert.deepEqual(doc.pageLabels, ["i", "ii", "iii", "1", "2", "3", "4"]);
+  assert.equal(doc.pageLabelSource, "layout");
+  const body = doc.blocks.find((b) => b.text.startsWith("Body text of page 5"));
+  assert.equal(pageRef(doc, body.position), "p. 2");
+  assert.ok(!doc.blocks.some((b) => /^(ii|iii|2|3|4)$/.test(b.text)), "page numbers are furniture, not text");
+  assert.deepEqual(resolvePages(doc, "p. iii").positions, [2]);
+  await E.closePdf(r.handle);
+});
+
+test("real pdf.js: appendix pages 'A-1', 'A-2' and 'Index-1' in the feet are page numbers; 'DIN A1' in a foot is not", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+  const { buildPdfDocument, pageRef } = await import("./document.js");
+  const r = await E.readPdf(makePagedPdf(["1", "2", "3", "A-1", "A-2", "Index-1", "Index-2"]));
+  const doc = buildPdfDocument(r.pages, { pageLabels: r.pageLabels });
+  assert.deepEqual(doc.pageLabels, ["1", "2", "3", "A-1", "A-2", "Index-1", "Index-2"]);
+  assert.equal(pageRef(doc, 4), "p. A-2");
+  await E.closePdf(r.handle);
+  const r2 = await E.readPdf(makePagedPdf(["DIN A1", "DIN A1", "DIN A1"]));
+  assert.equal(buildPdfDocument(r2.pages, { pageLabels: r2.pageLabels }).pageLabels, null);
+  await E.closePdf(r2.handle);
+});
+
+test("real pdf.js: a sentence running over a page break is one paragraph cited as 'pp. 40–41'", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+  const { buildPdfDocument, pageRangeRef } = await import("./document.js");
+  const r = await E.readPdf(makePagedPdf(["40", "41", "42"], ["This sentence starts on one page and", "continues on the next one.", "A new paragraph."]));
+  const doc = buildPdfDocument(r.pages, { pageLabels: r.pageLabels });
+  const joined = doc.blocks.find((b) => b.text.includes("starts on one page and continues on the next one."));
+  assert.ok(joined, doc.blocks.map((b) => b.text).join(" | "));
+  assert.equal(joined.joined, "across pages");
+  assert.equal(pageRangeRef(doc, joined.position, joined.endPosition), "pp. 40–41");
+  assert.deepEqual(joined.parts.map((p) => [p.text, pageRangeRef(doc, p.position)]), [["This sentence starts on one page and", "p. 40"], ["continues on the next one.", "p. 41"]]);
+  await E.closePdf(r.handle);
 });

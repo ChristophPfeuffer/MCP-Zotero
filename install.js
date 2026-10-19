@@ -11,11 +11,14 @@
 //      Support/zotero-mcp): index.js, package.json, package-lock.json, then
 //      `npm ci --omit=dev` there when the dependencies changed. The repo is
 //      only the source; Claude Desktop never runs files from it.
-//   3. Claude Desktop entry "zotero" (backup before every write).
+//   3. Claude Desktop entry "zotero" (backup before every write). The config
+//      file used is printed first; if several exist (standard and Store
+//      install), the one with the "zotero" entry is used, else you pick.
 //
 // Choices (install folder, node-wrapper folder, API mode and key) are asked
 // on the first run and remembered: the folders via install.json in the
-// install folder, mode and key in the Claude Desktop entry itself. To change:
+// install folder, mode and key in the Claude Desktop entry itself. A Web API
+// entry without a key is asked for its key on every run. To change:
 //   node install.js --change-locations     re-open the folder dialog
 //   node install.js --change-settings      re-ask local/Web API and the key
 //   NEW_API_KEY=<key> node install.js      replace the key directly
@@ -152,13 +155,27 @@ async function chooseLocations(prompter, config, existingEntry, changeLocations)
   return { targetDir, wrapperDir };
 }
 
-async function chooseSettings(prompter, existingEntry, changeSettings) {
+// Mode and key. An existing entry's choices are kept (--change-settings
+// re-asks) — except a Web API entry without a key: then the key is asked on
+// every run until one is set. otherKey ({ value, path } or null): a key this
+// server's entry holds in another Claude Desktop config file; offered first.
+export async function chooseSettings(prompter, existingEntry, changeSettings, { otherKey = null, newKey = process.env.NEW_API_KEY && process.env.NEW_API_KEY.trim(), log = out } = {}) {
   const existing = existingSettings(existingEntry);
-  const newKey = process.env.NEW_API_KEY && process.env.NEW_API_KEY.trim();
+  const askKey = async (current) => {
+    if (otherKey && otherKey.value !== current && (await prompter.confirm(`Use the API key ${lib.maskSecret(otherKey.value)} from ${otherKey.path}?`))) return otherKey.value;
+    log.warn("Input below is NOT masked — visible on screen.");
+    const key = (await prompter.ask("Zotero API key (zotero.org/settings/keys): ")).trim();
+    if (!key) log.warn("No key set — the Web API mode won't work until one is added. The next run of the installer asks again.");
+    return key;
+  };
   if (existing && !changeSettings) {
-    const apiKey = newKey || existing.apiKey;
-    if (newKey) out.ok("API key replaced (NEW_API_KEY).");
-    out.debug(`Mode: ${existing.useLocal ? "local API (Zotero desktop app)" : "Web API"}${!existing.useLocal && apiKey ? `, key ${lib.maskSecret(apiKey)}` : ""} — kept (--change-settings to change).`);
+    let apiKey = newKey || existing.apiKey;
+    if (newKey) log.ok("API key replaced (NEW_API_KEY).");
+    if (!existing.useLocal && !apiKey) {
+      log.warn("The Claude Desktop entry uses the Web API but has no API key.");
+      apiKey = await askKey("");
+    }
+    log.debug(`Mode: ${existing.useLocal ? "local API (Zotero desktop app)" : "Web API"}${!existing.useLocal && apiKey ? `, key ${lib.maskSecret(apiKey)}` : ""} — kept (--change-settings to change).`);
     return { useLocal: existing.useLocal, apiKey };
   }
   const useLocal = !(await prompter.confirm("Use the Web API (zotero.org)? No = local API of the Zotero desktop app", !(existing && existing.useLocal)));
@@ -167,9 +184,7 @@ async function chooseSettings(prompter, existingEntry, changeSettings) {
     if (newKey) {
       apiKey = newKey;
     } else if (!apiKey || !(await prompter.confirm(`Keep the stored API key ${lib.maskSecret(apiKey)}?`))) {
-      out.warn("Input below is NOT masked — visible on screen.");
-      apiKey = (await prompter.ask("Zotero API key (zotero.org/settings/keys): ")).trim();
-      if (!apiKey) out.warn("No key set — add ZOTERO_API_KEY later, or re-run with --change-settings.");
+      apiKey = await askKey(apiKey);
     }
   }
   return { useLocal, apiKey };
@@ -204,14 +219,14 @@ export async function main() {
   if (!existsSync(join(HERE, "index.js"))) out.fail(`index.js not found next to this script (in ${HERE}).`);
   runChecks();
 
-  const configPath = lib.resolveConfigPath(lib.candidateConfigPaths()).path;
-  const config = lib.readClaudeConfig(configPath);
-  const existingEntry = config.mcpServers[SERVER_NAME];
-
   const prompter = lib.createPrompter();
   try {
+    const { path: configPath, others } = await lib.chooseConfigPath(prompter, { serverName: SERVER_NAME });
+    const config = lib.readClaudeConfig(configPath);
+    const existingEntry = config.mcpServers[SERVER_NAME];
+    const otherKey = lib.secretFromConfigs(others, SERVER_NAME, "ZOTERO_API_KEY");
     const { targetDir, wrapperDir } = await chooseLocations(prompter, config, existingEntry, changeLocations);
-    const { useLocal, apiKey } = await chooseSettings(prompter, existingEntry, changeSettings);
+    const { useLocal, apiKey } = await chooseSettings(prompter, existingEntry, changeSettings, { otherKey });
     const command = await installFiles(prompter, targetDir, wrapperDir);
 
     out.section("3/3 — Claude Desktop");
@@ -222,7 +237,7 @@ export async function main() {
       const old = oldLocation(existingEntry, targetDir);
       if (old) out.debug(`The old copy in ${old} is no longer used; delete it once everything works.`);
     }
-    if (!useLocal && !apiKey) out.warn("No API key set — the Web API mode won't work until one is added.");
+    if (!useLocal && !apiKey) out.warn("No API key set — the Web API mode won't work until one is added. Re-run the installer to set it.");
   } finally {
     prompter.close();
   }

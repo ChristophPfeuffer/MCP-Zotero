@@ -284,5 +284,157 @@ test("locateChapter: by page labels (PDF or printed numbers), else by the chapte
 test("printedPageLabels: page numbers in running heads give the labels when the PDF has none", () => {
   const pages = [0, 1, 2, 3].map((position) => ({ position, lines: [{ furniture: true, text: String(position + 101) }], footnotes: [] }));
   assert.deepEqual(D.printedPageLabels(pages), ["101", "102", "103", "104"]);
-  assert.equal(D.printedPageLabels(pages.slice(0, 2)), null, "too few pages to trust");
+  assert.equal(D.printedPageLabels(pages.slice(0, 1)), null, "one page is too few to trust");
+});
+
+// ---------------------------------------------------------------------------
+// Printed page numbers: p. / pos., roman series, case, input forms
+// ---------------------------------------------------------------------------
+
+const furniturePages = (texts) => texts.map((t, position) => ({ position, lines: t === null ? [] : [{ furniture: true, text: t }], footnotes: [] }));
+
+test("printedPageLabels: number at the start or end of a running head/foot; 6-digit journal pagination", () => {
+  const pages = furniturePages(["167653 VOLUME 7, 2019", "VOLUME 7, 2019 167654", "167655 VOLUME 7, 2019", "VOLUME 7, 2019 167656"]);
+  assert.deepEqual(D.printedPageLabels(pages), ["167653", "167654", "167655", "167656"]);
+});
+
+test("printedPageLabels: a cover gets no number (never 'p. 0'); an unnumbered first page is filled in", () => {
+  // cover, first article page (no number printed), then 2, 3, 4
+  const pages = furniturePages([null, null, "2 I. Y. WUNI ET AL.", "DIGITAL TWIN 3", "4 I. Y. WUNI ET AL."]);
+  assert.deepEqual(D.printedPageLabels(pages), [null, "1", "2", "3", "4"]);
+});
+
+test("printedPageLabels: lower-case roman front matter, arabic body, upper-case roman after it — case kept", () => {
+  const pages = furniturePages([null, "ii", "iii", null, "1", "2", "3", "4", "I", "II"]);
+  assert.deepEqual(D.printedPageLabels(pages), ["i", "ii", "iii", "iv", "1", "2", "3", "4", "I", "II"]);
+});
+
+test("printedPageLabels: series don't extend over a page whose own number disagrees", () => {
+  const pages = furniturePages(["1", "2", "3", "99", null]);
+  assert.deepEqual(D.printedPageLabels(pages), ["1", "2", "3", null, null]);
+});
+
+test("pageNumberKind: arabic, roman, ROMAN, prefixed (A-3, Glossary-1); no mixed case, no non-canonical numerals", () => {
+  assert.equal(D.pageNumberKind("12"), "arabic");
+  assert.equal(D.pageNumberKind("xiv"), "roman");
+  assert.equal(D.pageNumberKind("XIV"), "ROMAN");
+  assert.equal(D.pageNumberKind("A-3"), "pre:A-");
+  assert.equal(D.pageNumberKind("Glossary-1"), "pre:Glossary-");
+  assert.equal(D.pageNumberValue("Index-12", "pre:Index-"), 12);
+  assert.equal(D.pageNumberKind("A1"), null, "no separator: not from running heads/feet");
+  assert.equal(D.pageNumberKind("A1", { fromPdf: true }), "pre:A", "…but from the PDF's own labels");
+  for (const s of ["Xiv", "iiii", "IC", "A", "a-3", "Ab-1", "DIN", "", null]) assert.equal(D.pageNumberKind(s), null, String(s));
+});
+
+test("choosePageLabels: PDF labels win, unless they are only 1..N while the running feet say otherwise", () => {
+  assert.deepEqual(D.choosePageLabels(["i", "ii", "1"], null, 3), { labels: ["i", "ii", "1"], via: "pdf" });
+  assert.deepEqual(D.choosePageLabels(["1", "2", "3"], ["167653", "167654", "167655"], 3).via, "layout");
+  assert.deepEqual(D.choosePageLabels(["1", "2", "3"], ["1", "2", "3"], 3).via, "pdf");
+  assert.deepEqual(D.choosePageLabels(["A-1", "A-2"], null, 2).labels, ["A-1", "A-2"], "appendix numbering");
+  assert.deepEqual(D.choosePageLabels(["C1", "1", "2", "A1", "A2"], null, 5).labels, [null, "1", "2", "A1", "A2"], "a lone 'C1' (cover) is no page number, A1/A2 are");
+  assert.deepEqual(D.choosePageLabels(["Cover", "Back"], null, 2), null, "words -> no labels");
+  assert.deepEqual(
+    D.choosePageLabels(["1", "1", "2", "3"], [null, "1", "2", "3"], 4).labels,
+    [null, "1", "2", "3"],
+    "a cover labelled '1' next to the article's '1' -> dropped (the feet give the cover no number)"
+  );
+  assert.deepEqual(
+    D.choosePageLabels(["1", "1", "2", "3"], [null, null, "2", "3"], 4).labels,
+    [null, "1", "2", "3"],
+    "…also when the feet don't show the article's first number: its '1' is continued by '2', the cover's isn't"
+  );
+  assert.deepEqual(D.choosePageLabels(["1", "2", "1", "2"], null, 4).labels, ["1", "2", "1", "2"], "duplicates without running-feet evidence are kept (each result has its own link)");
+  assert.deepEqual(D.choosePageLabels(null, null, 2), null);
+});
+
+const labelled = (labels) => ({ source: "file-pdf", pages: labels.length, pageLabels: labels, blocks: labels.map((_, i) => ({ text: `t${i}`, position: i })), elements: [] });
+
+test("pageRef: 'p. <label>' or 'pos. N' counted from 1; nothing without a position", () => {
+  const doc = labelled([null, "1", "ii"]);
+  assert.equal(D.pageRef(doc, 0), "pos. 1");
+  assert.equal(D.pageRef(doc, 1), "p. 1");
+  assert.equal(D.pageRef(doc, 2), "p. ii");
+  assert.equal(D.pageRef(doc, undefined), undefined);
+  assert.equal(D.pageRef({ pageLabels: null }, 4), "pos. 5");
+});
+
+test("resolvePages: p./bare/pos./ranges/links; case matters; duplicates name all pages; errors show the numbering", () => {
+  const doc = labelled([null, "i", "ii", "1", "2", "3", "I", "II", "1"]);
+  assert.deepEqual(D.resolvePages(doc, "p. 2").positions, [4]);
+  assert.deepEqual(D.resolvePages(doc, "2").positions, [4]);
+  assert.deepEqual(D.resolvePages(doc, "p. ii").positions, [2]);
+  assert.deepEqual(D.resolvePages(doc, "p. II").positions, [7], "upper and lower case are different pages");
+  assert.deepEqual(D.resolvePages(doc, "pos. 1").positions, [0]);
+  assert.deepEqual(D.resolvePages(doc, "pp. 2–3").positions, [4, 5]);
+  assert.deepEqual(D.resolvePages(doc, "pos. 2-4").positions, [1, 2, 3]);
+  const dup = D.resolvePages(doc, "p. 1");
+  assert.deepEqual(dup.positions, [3, 8]);
+  assert.deepEqual(dup.ambiguous, ["1"]);
+  assert.deepEqual(D.resolvePages(doc, "zotero://open-pdf/groups/9/items/ATT1?page=9&annotation=X", { attachmentKey: "ATT1" }).positions, [8]);
+  assert.throws(() => D.resolvePages(doc, "zotero://open-pdf/groups/9/items/OTHER?page=1", { attachmentKey: "ATT1" }), /points to attachment 'OTHER'/);
+  assert.throws(() => D.resolvePages(doc, "p. 7"), /No page is printed as "7"\. Pages of this document: pos\. 1, pp\. i–ii \(pos\. 2–3\), pp\. 1–3 \(pos\. 4–6\), pp\. I–II \(pos\. 7–8\), p\. 1 \(pos\. 9\)/);
+  assert.throws(() => D.resolvePages(doc, "pos. 10"), /file has 9 pages/);
+  assert.throws(() => D.resolvePages({ blocks: [{ text: "x" }], elements: [] }, "p. 1"), /web snapshot/);
+});
+
+test("restrictToPositions / search: results name their pages, not positions", () => {
+  const doc = labelled([null, "1", "2"]);
+  const part = D.restrictToPositions(doc, [0, 2], "page test");
+  assert.deepEqual(part.blocks.map((b) => b.text), ["t0", "t2"]);
+  assert.deepEqual(part.part.pages, ["pos. 1", "p. 2"]);
+  assert.deepEqual(D.search(doc, ["t2"]).hitPages, ["p. 2"]);
+});
+
+test("printedPageLabels: appendix pages 'A-1', 'B-1' and 'Glossary-1' from the feet, each prefix its own numbering", () => {
+  const pages = furniturePages(["98", "99", "100", "A-1", "A-2", "A-3", "B-1", "B-2", "Glossary-1", "Glossary-2"]);
+  assert.deepEqual(D.printedPageLabels(pages), ["98", "99", "100", "A-1", "A-2", "A-3", "B-1", "B-2", "Glossary-1", "Glossary-2"]);
+});
+
+test("resolvePages: prefixed pages and ranges of them; a hyphen inside a page isn't a range", () => {
+  const doc = labelled(["1", "2", "A-1", "A-2", "A-3", "Glossary-1"]);
+  assert.deepEqual(D.resolvePages(doc, "p. A-2").positions, [3]);
+  assert.deepEqual(D.resolvePages(doc, "pp. A-1–A-3").positions, [2, 3, 4]);
+  assert.deepEqual(D.resolvePages(doc, "A-1-A-2").positions, [2, 3]);
+  assert.deepEqual(D.resolvePages(doc, "p. 1-2").positions, [0, 1]);
+  assert.deepEqual(D.resolvePages(doc, "Glossary-1").positions, [5]);
+  assert.throws(() => D.resolvePages(doc, "p. A-9"), /No page is printed as "A-9"\. Pages of this document: pp\. 1–2 \(pos\. 1–2\), pp\. A-1–A-3 \(pos\. 3–5\), p\. Glossary-1 \(pos\. 6\)/);
+});
+
+test("pageRangeRef: 'pp. a–b' (en dash) over a page break; 'pos. a–b' if an end has no printed number; one page = pageRef", () => {
+  const doc = labelled([null, "xv", "1", "A-1", "A-2"]);
+  assert.equal(D.pageRangeRef(doc, 1, 2), "pp. xv–1");
+  assert.equal(D.pageRangeRef(doc, 3, 4), "pp. A-1–A-2");
+  assert.equal(D.pageRangeRef(doc, 0, 1), "pos. 1–2");
+  assert.equal(D.pageRangeRef(doc, 2, 2), "p. 1");
+  assert.equal(D.pageRangeRef(doc, 2), "p. 1");
+});
+
+test("a paragraph joined across a page break knows its last page; restricting to that page keeps it; hitPages shows the range", () => {
+  const doc = { ...labelled(["11", "12", "13"]), blocks: [{ id: "b1", text: "starts here and goes on", position: 0, endPosition: 1 }, { id: "b2", text: "other", position: 2 }] };
+  assert.deepEqual(D.restrictToPositions(doc, [1], "t").blocks.map((b) => b.id), ["b1"]);
+  assert.deepEqual(D.search(doc, ["goes on"]).hitPages, ["pp. 11–12"]);
+  assert.equal(D.blockJson(doc.blocks[0]).endPosition, 1);
+});
+
+test("markFurniture: a running head on every other page (left/right pages, odd page count) is furniture", () => {
+  const pages = Array.from({ length: 19 }, (_, i) => {
+    const line = (text, y) => ({ text, y, x0: 0, x1: 100 });
+    const lines = [line(`Body text ${i}`, 400)];
+    if (i % 2 === 1) lines.push(line("B. R. Barricelli et al.: Survey on DT", 780)); // 9 of 19 pages
+    return { position: i, pageH: 800, lines, footnotes: [] };
+  });
+  D.markFurniture(pages);
+  assert.ok(pages[1].lines.find((l) => l.text.startsWith("B. R.")).furniture);
+  assert.ok(!pages[1].lines.find((l) => l.text.startsWith("Body")).furniture);
+});
+
+test("a paragraph over a page break has one part per page; hitPages names only the page(s) the words are on", () => {
+  const doc = {
+    ...labelled(["40", "41"]),
+    blocks: [{ id: "b1", text: "starts on one page and continues on the next one.", position: 0, endPosition: 1, parts: [{ text: "starts on one page and", position: 0 }, { text: "continues on the next one.", position: 1 }] }],
+  };
+  assert.deepEqual(D.search(doc, ["starts on one"]).hitPages, ["p. 40"], "only on the first page -> p., not pp.");
+  assert.deepEqual(D.search(doc, ["next one"]).hitPages, ["p. 41"]);
+  assert.deepEqual(D.search(doc, ["page and continues"]).hitPages, ["pp. 40–41"], "words across the break -> the range");
+  assert.deepEqual(D.blockJson(doc.blocks[0]).parts, [{ text: "starts on one page and", position: 0 }, { text: "continues on the next one.", position: 1 }]);
 });

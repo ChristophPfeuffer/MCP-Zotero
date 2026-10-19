@@ -244,11 +244,15 @@ function markFurniture(pages) {
     }
     for (const k of seen) counts.set(k, (counts.get(k) || 0) + 1);
   }
-  const min = Math.max(2, Math.ceil(pages.length * 0.5));
+  // Running heads alternate between left and right pages, so one of them is
+  // on (just under) half of the pages — 40% is enough at the page edge.
+  const min = Math.max(2, Math.ceil(pages.length * 0.4));
   for (const p of pages) {
     for (const l of [...p.lines, ...p.footnotes]) {
       const edge = l.y > p.pageH * 0.92 || l.y < p.pageH * 0.08;
-      if (edge && ((pages.length >= 3 && counts.get(key(l)) >= min) || /^\d{1,4}$/.test(l.text))) l.furniture = true;
+      // a lone page number may sit a little further in (chapter openings)
+      const nearEdge = l.y > p.pageH * 0.9 || l.y < p.pageH * 0.1;
+      if ((edge && pages.length >= 3 && counts.get(key(l)) >= min) || (nearEdge && pageNumberKind(l.text) !== null)) l.furniture = true;
     }
   }
 }
@@ -455,9 +459,17 @@ function blocksFromPages(pages) {
   const blocks = [];
   let cur = null;
   let prev = null;
+  const clean = (lines) => normalizeText(lines.join(" ").replace(/(\p{Ll})- (\p{Ll})/gu, "$1-$2").replace(/\s+/g, " ").trim());
   const flush = () => {
     if (cur) {
-      cur.text = normalizeText(cur.lines.join(" ").replace(/(\p{Ll})- (\p{Ll})/gu, "$1-$2").replace(/\s+/g, " ").trim());
+      cur.text = clean(cur.lines);
+      // a paragraph over a page break: the text of each page as its own part,
+      // so a quote from one page is cited with that page alone
+      if (cur.breaks) {
+        const cuts = [{ at: 0, position: cur.position }, ...cur.breaks];
+        cur.parts = cuts.map((c, k) => ({ text: clean(cur.lines.slice(c.at, k + 1 < cuts.length ? cuts[k + 1].at : undefined)), position: c.position }));
+        delete cur.breaks;
+      }
       delete cur.lines;
       if (cur.text) blocks.push(cur);
     }
@@ -489,9 +501,11 @@ function blocksFromPages(pages) {
         // continuation across a column or page break: previous paragraph
         // ended mid-sentence and this line starts lower-case
         if (cur && !sameFlow && !TERMINAL.test(cur.lines[cur.lines.length - 1]) && /^\p{Ll}/u.test(line.text) && Math.abs(line.size - prev.size) <= 0.6) {
+          if (line.position !== (cur.endPosition ?? cur.position)) (cur.breaks ||= []).push({ at: cur.lines.length, position: line.position });
           cur.lines.push(line.text);
           cur.status = "inferred";
-          cur.joined = cur.position === line.position ? "across columns" : "across pages";
+          if (line.position !== cur.position) cur.endPosition = line.position;
+          cur.joined = cur.endPosition !== undefined ? "across pages" : "across columns";
           prev = line;
           continue;
         }
@@ -652,26 +666,312 @@ function buildPdfDocument(rawPages, { tagged = false, pageLabels = null } = {}) 
   });
   const blocks = assignHeadingLevels(blocksFromPages(pages));
   const doc = finalize({ source: "file-pdf", readingOrder: "layout", tagged, pages: pages.length, blocks, elements, twoColumnPages: pages.filter((p) => p.twoColumns).map((p) => p.position) });
-  doc.pageLabels = pageLabels || printedPageLabels(pages);
+  const chosen = choosePageLabels(pageLabels, printedPageLabels(pages), pages.length);
+  doc.pageLabels = chosen ? chosen.labels : null;
+  doc.pageLabelSource = chosen ? chosen.via : null;
   return doc;
 }
 
-// Printed page numbers from the running heads/feet, if the PDF has no page
-// labels: the most common (printed number − position) offset across pages.
-// null if fewer than 3 pages agree.
+// ---------------------------------------------------------------------------
+// Printed page numbers
+// ---------------------------------------------------------------------------
+//
+// A page is cited by its printed number ("p. 12", "p. iv", "p. IV") or, where
+// none is known (a cover, a PDF without numbers), by its place in the file
+// ("pos. 3" = the 3rd page of the file, the same number the zotero:// link
+// uses). Kinds of printed numbers: arabic, lower-case roman, upper-case
+// roman — case matters, "ii" and "II" are different pages — and arabic with
+// a prefix, as appendices are numbered after ISO 7144 (per Hering 2019):
+// "A-1", "B-12", "Glossary-1", "Index-3". Each prefix is a numbering of its
+// own. Without a hyphen ("A1") a prefix is only taken from the PDF's own page
+// labels, never from running heads/feet ("DIN A1" is no page number).
+
+const ROMAN_STEPS = [[1000, "M"], [900, "CM"], [500, "D"], [400, "CD"], [100, "C"], [90, "XC"], [50, "L"], [40, "XL"], [10, "X"], [9, "IX"], [5, "V"], [4, "IV"], [1, "I"]];
+function toRoman(n) {
+  let out = "";
+  for (const [v, r] of ROMAN_STEPS) while (n >= v) {
+    out += r;
+    n -= v;
+  }
+  return out;
+}
+
+// "arabic" | "roman" (lower case) | "ROMAN" (upper case) | "pre:<prefix><sep>"
+// (e.g. "pre:A-", "pre:Glossary-") | null. Only canonical numerals count
+// ("iiii" or "IC" don't), never mixed case. { fromPdf: true } also accepts a
+// prefix without separator ("A1"), as found in a PDF's own page labels.
+const PREFIXED = /^([A-Z]|[A-Z][a-z]{2,15})([-–])(\d{1,4})$/;
+const PREFIXED_BARE = /^([A-Z])()(\d{1,4})$/;
+function pageNumberKind(s, { fromPdf = false } = {}) {
+  if (typeof s !== "string") return null;
+  if (/^\d{1,7}$/.test(s)) return "arabic";
+  if (/^[ivxlcdm]{1,12}$/.test(s) && toRoman(romanValue(s)).toLowerCase() === s) return "roman";
+  if (/^[IVXLCDM]{1,12}$/.test(s) && toRoman(romanValue(s)) === s) return "ROMAN";
+  const m = s.match(PREFIXED) || (fromPdf && s.match(PREFIXED_BARE));
+  if (m) return `pre:${m[1]}${m[2]}`;
+  return null;
+}
+function pageNumberValue(s, kind) {
+  if (kind === "arabic") return Number(s);
+  if (kind === "roman" || kind === "ROMAN") return romanValue(s);
+  return Number(s.slice(kind.length - 4));
+}
+function pageNumberText(v, kind) {
+  if (kind === "arabic") return String(v);
+  if (kind === "roman") return toRoman(v).toLowerCase();
+  if (kind === "ROMAN") return toRoman(v);
+  return `${kind.slice(4)}${v}`;
+}
+
+const SERIES_MIN_DEFAULT = 2;
+const SERIES_MIN = { arabic: 2, roman: 2, ROMAN: 2 };
+const SERIES_GAP = 5; // pages without a detected number allowed inside one section
+const SERIES_FILL = 2; // pages a section may fill beyond its own (blind folios: chapter openings, an article's first page)
+
+// Printed page numbers from the running heads/feet (the first or last word
+// of a line at the top/bottom edge). Per kind (arabic, roman, ROMAN) and
+// offset (number − position) the pages are grouped into sections of
+// neighbouring pages; a section counts if at least SERIES_MIN pages agree.
+// Several sections per kind are possible (a removed blank page shifts the
+// offset). A section fills at most SERIES_FILL neighbouring pages without a
+// number of their own, never a page whose own number of that kind disagrees,
+// never a value below 1 (a cover gets no number). One label (or null) per
+// page; null if no section was found.
 function printedPageLabels(pages) {
-  const offsets = new Map();
+  const byKey = new Map(); // "kind|offset" -> positions
+  const own = new Map(); // position -> {kind: Set(values)}
   for (const p of pages) {
+    const edge = (l) => l.furniture || (p.pageH && (l.y > p.pageH * 0.92 || l.y < p.pageH * 0.08));
     for (const l of [...p.lines, ...p.footnotes]) {
-      if (l.furniture && /^\d{1,4}$/.test(l.text)) {
-        const off = Number(l.text) - p.position;
-        offsets.set(off, (offsets.get(off) || 0) + 1);
+      if (!edge(l)) continue;
+      const toks = l.text.trim().split(/\s+/);
+      for (const t of new Set([toks[0], toks[toks.length - 1]])) {
+        const kind = pageNumberKind(t);
+        if (!kind) continue;
+        const v = pageNumberValue(t, kind);
+        const k = `${kind}|${v - p.position}`;
+        if (!byKey.has(k)) byKey.set(k, new Set());
+        byKey.get(k).add(p.position);
+        if (!own.has(p.position)) own.set(p.position, {});
+        (own.get(p.position)[kind] ||= new Set()).add(v);
       }
     }
   }
-  const best = [...offsets.entries()].sort((a, b) => b[1] - a[1])[0];
-  if (!best || best[1] < 3) return null;
-  return pages.map((p) => String(p.position + best[0]));
+  const candidates = [];
+  for (const [k, set] of byKey) {
+    const [kind, off] = k.split("|");
+    const ps = [...set].sort((x, y) => x - y);
+    let run = [ps[0]];
+    const flush = () => {
+      if (run.length >= (SERIES_MIN[kind] ?? SERIES_MIN_DEFAULT)) candidates.push({ kind, offset: Number(off), from: run[0], to: run[run.length - 1], size: run.length });
+    };
+    for (const p of ps.slice(1)) {
+      if (p - run[run.length - 1] <= SERIES_GAP + 1) run.push(p);
+      else {
+        flush();
+        run = [p];
+      }
+    }
+    flush();
+  }
+  if (!candidates.length) return null;
+  // biggest sections first; a section overlapping an accepted one is noise
+  candidates.sort((x, y) => y.size - x.size || x.from - y.from);
+  const kept = [];
+  for (const c of candidates) if (!kept.some((s) => c.from <= s.to && c.to >= s.from)) kept.push(c);
+  kept.sort((x, y) => x.from - y.from);
+  const n = pages.length;
+  const owner = new Array(n).fill(null);
+  const fits = (s, pos) => {
+    const v = s.offset + pos;
+    const o = own.get(pos) && own.get(pos)[s.kind];
+    return v >= 1 && (!o || o.has(v));
+  };
+  for (const s of kept) for (let pos = s.from; pos <= s.to; pos++) if (fits(s, pos)) owner[pos] = s;
+  // fill: first each section backwards, then forwards
+  for (const s of kept) for (let pos = s.from - 1, k = 0; k < SERIES_FILL && pos >= 0 && owner[pos] === null && fits(s, pos); pos--, k++) owner[pos] = s;
+  for (const s of kept) for (let pos = s.to + 1, k = 0; k < SERIES_FILL && pos < n && owner[pos] === null && fits(s, pos); pos++, k++) owner[pos] = s;
+  return owner.map((s, pos) => (s ? pageNumberText(s.offset + pos, s.kind) : null));
+}
+
+// Which labels to use: the PDF's own page labels, unless they are only the
+// trivial 1..N while the running heads/feet show other numbers (e.g. a
+// journal article printed as 167653–167671). Labels that are no number of a
+// recognised kind (empty, letters) become null -> "pos. N". A prefix without
+// separator ("A1") is kept only where a neighbouring page continues it
+// ("A2"): a lone cover label like Springer's "C1" is no page number. A label
+// that also names another page and that the running heads/feet don't confirm
+// is dropped too (a cover labelled "1" next to the article's own "1").
+// {labels, via: "pdf" | "layout"} or null.
+function choosePageLabels(fromPdf, fromLayout, n) {
+  const usable = (l) => {
+    const kind = pageNumberKind(l, { fromPdf: true });
+    return kind && pageNumberValue(l, kind) >= 1 ? l : null;
+  };
+  let pdf = Array.isArray(fromPdf) && fromPdf.length === n ? fromPdf.map(usable) : null;
+  if (pdf) {
+    const bare = (l) => l && PREFIXED_BARE.test(l);
+    const kindOf = (l) => pageNumberKind(l, { fromPdf: true });
+    const continues = (i, j, d) => pdf[j] && kindOf(pdf[j]) === kindOf(pdf[i]) && pageNumberValue(pdf[j], kindOf(pdf[j])) === pageNumberValue(pdf[i], kindOf(pdf[i])) + d;
+    pdf = pdf.map((l, i) => (bare(l) && !(continues(i, i - 1, -1) || continues(i, i + 1, 1)) ? null : l));
+  }
+  // A PDF label that also names another page (e.g. Taylor & Francis label
+  // their cover "1" and the article's first page "1" too) is kept only where
+  // the running heads/feet confirm it or a neighbouring page continues it
+  // ("1" followed by "2"); the cover's "1" followed by another "1" is dropped.
+  if (pdf) {
+    const src = pdf;
+    const count = new Map();
+    for (const l of src) if (l) count.set(l, (count.get(l) || 0) + 1);
+    const kindOf = (l) => pageNumberKind(l, { fromPdf: true });
+    const continued = (i, j, d) => src[j] && kindOf(src[j]) === kindOf(src[i]) && pageNumberValue(src[j], kindOf(src[j])) === pageNumberValue(src[i], kindOf(src[i])) + d;
+    pdf = src.map((l, i) => {
+      if (!l || count.get(l) < 2) return l;
+      if (fromLayout && fromLayout[i] === l) return l;
+      return continued(i, i + 1, 1) || continued(i, i - 1, -1) ? l : null;
+    });
+  }
+  const pdfUsable = pdf && pdf.some(Boolean);
+  const trivial = pdfUsable && pdf.every((l, i) => l === String(i + 1));
+  const layoutDiffers = fromLayout && fromLayout.some((l, i) => l !== null && l !== String(i + 1));
+  if (pdfUsable && !(trivial && layoutDiffers)) return { labels: pdf, via: "pdf" };
+  if (fromLayout) return { labels: fromLayout, via: "layout" };
+  return null;
+}
+
+// How a page is cited: "p. <printed number>" or "pos. <N>" (N-th page of
+// the file, counted from 1). undefined for no position (web snapshots).
+function pageRef(doc, position) {
+  if (position === undefined || position === null) return undefined;
+  const l = doc && doc.pageLabels && doc.pageLabels[position];
+  return l ? `p. ${l}` : `pos. ${position + 1}`;
+}
+
+// How a passage over several pages is cited (APA/IEEE: "pp." and a range;
+// APA prescribes an en dash, which also keeps "pp. A-1–A-3" unambiguous):
+// "pp. 12–13", "pp. xv–1"; "pos. 3–4" if either end has no printed number.
+// One page: pageRef.
+function pageRangeRef(doc, start, end) {
+  if (end === undefined || end === null || end === start) return pageRef(doc, start);
+  const a = doc && doc.pageLabels && doc.pageLabels[start];
+  const b = doc && doc.pageLabels && doc.pageLabels[end];
+  return a && b ? `pp. ${a}–${b}` : `pos. ${start + 1}–${end + 1}`;
+}
+
+// The page(s) where the searched words of a hit actually are: for a
+// paragraph over a page break only the part(s) that contain them.
+function hitPageRef(doc, block, terms) {
+  if (!block.parts) return pageRangeRef(doc, block.position, block.endPosition);
+  const wanted = terms.map((t) => matchForms(t)[0].trim());
+  const hit = block.parts.filter((p) => matchForms(p.text).some((f) => wanted.some((w) => f.includes(w))));
+  if (!hit.length) return pageRangeRef(doc, block.position, block.endPosition); // the words run over the break
+  return pageRangeRef(doc, hit[0].position, hit[hit.length - 1].position);
+}
+
+// Number of pages a document has (PDF: from the file; index text: from the
+// page breaks it carries).
+function pageCount(doc) {
+  if (doc.pages) return doc.pages;
+  const ps = doc.blocks.map((b) => b.position).filter((p) => p !== undefined);
+  return ps.length ? Math.max(...ps) + 1 : 0;
+}
+
+// The printed numbering of a document in short, e.g.
+// "pos. 1, pp. i–xii (pos. 2–13), pp. 1–300 (pos. 14–313)".
+function pageNumberingSummary(doc) {
+  const n = pageCount(doc);
+  const runs = [];
+  for (let pos = 0; pos < n; pos++) {
+    const l = doc.pageLabels && doc.pageLabels[pos];
+    const kind = l ? pageNumberKind(l, { fromPdf: true }) : null;
+    const last = runs[runs.length - 1];
+    const cont = last && (kind === null ? last.kind === null : last.kind === kind && pageNumberValue(l, kind) === last.endValue + 1);
+    if (cont) {
+      last.to = pos;
+      if (kind) {
+        last.endValue++;
+        last.end = l;
+      }
+    } else {
+      runs.push({ kind, from: pos, to: pos, start: l, end: l, endValue: kind ? pageNumberValue(l, kind) : null });
+    }
+  }
+  const span = (a, b) => (a === b ? `${a}` : `${a}–${b}`);
+  return runs
+    .map((r) => (r.kind === null ? `pos. ${span(r.from + 1, r.to + 1)}` : `${r.start === r.end ? "p." : "pp."} ${span(r.start, r.end)} (pos. ${span(r.from + 1, r.to + 1)})`))
+    .join(", ");
+}
+
+// The pages a 'page' argument names. Accepted: "p. 12", "12", "p. iv",
+// "pos. 3", a range ("p. 12–14", "pos. 2-4", "pp. 12–14"), or a
+// zotero://open-pdf link to this attachment. Printed numbers are matched
+// exactly (case matters); a number printed on several pages names all of
+// them. Returns {positions, ambiguous: [label…]} or throws with the
+// document's numbering, so the caller can correct the request in one step.
+function resolvePages(doc, input, { attachmentKey } = {}) {
+  const n = pageCount(doc);
+  if (!n) throw new Error("This document has no pages (a web snapshot) — 'page' can't be used.");
+  const raw = String(input).trim();
+  const link = raw.match(/^zotero:\/\/open-pdf\/(?:groups\/\d+|library)\/items\/([A-Za-z0-9]+)\?(.*)$/);
+  if (link) {
+    if (attachmentKey && link[1] !== attachmentKey) throw new Error(`The link points to attachment '${link[1]}', not '${attachmentKey}'.`);
+    const pg = new URLSearchParams(link[2]).get("page");
+    if (!/^\d+$/.test(pg || "")) throw new Error("The link has no page=<number>.");
+    return resolvePages(doc, `pos. ${pg}`);
+  }
+  const posForm = /^pos\.?\s*/i.test(raw);
+  const body = raw.replace(/^(?:pos|pp|p)\.?\s*/i, "");
+  if (!body) throw new Error(`'${raw}' is not a page: use "p. 12", "p. iv", "p. A-3", "pos. 3" or a range like "p. 12–14".`);
+  const summary = () => `Pages of this document: ${pageNumberingSummary(doc)}.`;
+  const ambiguous = [];
+  const find = (tok) => {
+    if (posForm) {
+      if (!/^\d+$/.test(tok) || Number(tok) < 1 || Number(tok) > n) throw new Error(`There is no pos. ${tok}: the file has ${n} pages (pos. 1–${n}).`);
+      return [Number(tok) - 1];
+    }
+    const hits = [];
+    (doc.pageLabels || []).forEach((l, i) => l === tok && hits.push(i));
+    if (!hits.length) throw new Error(`No page is printed as "${tok}". ${summary()}`);
+    if (hits.length > 1) ambiguous.push(tok);
+    return hits;
+  };
+  // A single page ("A-3" contains a hyphen, so try the whole first), else a
+  // range split at one of its dashes ("12–14", "A-1–A-5", "A-1-A-5").
+  const exists = (tok) => (posForm ? /^\d+$/.test(tok) && Number(tok) >= 1 && Number(tok) <= n : (doc.pageLabels || []).includes(tok));
+  let a = body;
+  let b;
+  if (!exists(body)) {
+    const cuts = [...body.matchAll(/\s*[-–—]\s*/g)].map((m) => [body.slice(0, m.index), body.slice(m.index + m[0].length)]);
+    const ok = cuts.find(([x, y]) => x && y && exists(x) && exists(y));
+    if (ok) [a, b] = ok;
+    else if (cuts.length === 1 && cuts[0][0] && cuts[0][1] && !PREFIXED.test(body)) [a, b] = cuts[0]; // let find() say which end is missing
+  }
+  const starts = find(a);
+  const ends = b === undefined ? null : find(b);
+  const positions = new Set();
+  for (const s of starts) {
+    if (!ends) {
+      positions.add(s);
+      continue;
+    }
+    const e = ends.find((x) => x >= s);
+    if (e === undefined) continue;
+    for (let p = s; p <= e; p++) positions.add(p);
+  }
+  if (!positions.size) throw new Error(`"${raw}" names no pages: its end comes before its start. ${summary()}`);
+  return { positions: [...positions].sort((x, y) => x - y), ambiguous: [...new Set(ambiguous)] };
+}
+
+// The document restricted to some pages.
+function restrictToPositions(doc, positions, via) {
+  const keep = new Set(positions);
+  const touches = (b) => keep.has(b.position) || (b.endPosition !== undefined && positions.some((p) => p > b.position && p <= b.endPosition));
+  return {
+    ...doc,
+    blocks: doc.blocks.filter(touches),
+    elements: doc.elements.filter((e) => keep.has(e.position)),
+    part: { pages: positions.map((p) => pageRef(doc, p)), via, status: "original" },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -725,7 +1025,7 @@ function restrictDocument(doc, loc) {
   const [p0, p1] = loc.range;
   const blocks = loc.blockRange ? doc.blocks.slice(loc.blockRange[0], loc.blockRange[1] + 1) : doc.blocks.filter((b) => b.position >= p0 && b.position <= p1);
   const elements = doc.elements.filter((e) => e.position === undefined || (e.position >= p0 && e.position <= p1));
-  return { ...doc, blocks, elements, part: { positions: [p0, p1], via: loc.via, status: "inferred" } };
+  return { ...doc, blocks, elements, part: { pages: [pageRef(doc, p0), pageRef(doc, p1)], via: loc.via, status: "inferred" } };
 }
 
 // ---------------------------------------------------------------------------
@@ -840,6 +1140,8 @@ function blockJson(b) {
   const out = { id: b.id, kind: b.kind, text: b.text, status: b.status };
   if (b.level) out.level = b.level;
   if (b.position !== undefined) out.position = b.position;
+  if (b.endPosition !== undefined) out.endPosition = b.endPosition;
+  if (b.parts) out.parts = b.parts.map((p) => ({ text: p.text, position: p.position }));
   if (b.column) out.column = b.column;
   if (b.joined) out.joined = b.joined;
   return out;
@@ -879,7 +1181,7 @@ function search(doc, terms, { context = 1, scope = "paragraph", maxHits = 10 } =
     if (hit.length) matches.push({ i, terms: hit });
   });
   const notes = [];
-  const result = { totalHits: matches.length, hitPositions: [...new Set(matches.map((m) => textual[m.i].position).filter((p) => p !== undefined))] };
+  const result = { totalHits: matches.length, hitPages: [...new Set(matches.filter((m) => textual[m.i].position !== undefined).map((m) => hitPageRef(doc, textual[m.i], m.terms)))] };
   const shown = matches.slice(0, maxHits);
   if (matches.length > shown.length) notes.push(`⚠️ ${matches.length} paragraphs match; the first ${shown.length} are shown — raise 'max_hits' or narrow the query.`);
 
@@ -972,6 +1274,16 @@ export {
   numberingReadings,
   assignHeadingLevels,
   printedPageLabels,
+  choosePageLabels,
+  pageNumberKind,
+  pageNumberValue,
+  toRoman,
+  pageRef,
+  pageRangeRef,
+  pageCount,
+  pageNumberingSummary,
+  resolvePages,
+  restrictToPositions,
   parsePageRange,
   locateChapter,
   restrictDocument,

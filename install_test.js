@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { rememberedLocations, oldLocation, existingSettings, buildEntry, needsTargetInstall, lockOutOfSync } from "./install.js";
+import { rememberedLocations, oldLocation, existingSettings, buildEntry, needsTargetInstall, lockOutOfSync, chooseSettings } from "./install.js";
 
 test("rememberedLocations: found via the entry's index.js folder + our install.json marker", () => {
   const dir = mkdtempSync(join(tmpdir(), "zot-inst-"));
@@ -57,4 +57,45 @@ test("lockOutOfSync: dependencies in package.json that the lock doesn't list (ye
   assert.deepEqual(lockOutOfSync(pkg, { packages: { "": { dependencies: { a: "^1.0.0", b: "2.0.0" } } } }), []);
   assert.deepEqual(lockOutOfSync(pkg, { packages: { "": { dependencies: { a: "^1.0.0" } } } }), ["b"]);
   assert.deepEqual(lockOutOfSync(pkg, null), ["a", "b"]);
+});
+
+const silent = { ok() {}, warn() {}, debug() {} };
+function prompterWith(answers) {
+  const asked = [];
+  const next = (q) => {
+    asked.push(q);
+    return answers.shift() ?? "";
+  };
+  return { asked, ask: async (q) => next(q), confirm: async (q, d = true) => { const a = String(next(q)).trim().toLowerCase(); return a === "" ? d : a === "y"; } };
+}
+
+test("chooseSettings: an existing entry with a key is kept without a question", async () => {
+  const p = prompterWith([]);
+  const r = await chooseSettings(p, { env: { ZOTERO_LOCAL: "false", ZOTERO_API_KEY: "key1" } }, false, { newKey: "", log: silent });
+  assert.deepEqual(r, { useLocal: false, apiKey: "key1" });
+  assert.equal(p.asked.length, 0);
+});
+
+test("chooseSettings: a Web API entry WITHOUT key asks for it on every run (not only with --change-settings)", async () => {
+  const entry = { env: { ZOTERO_LOCAL: "false" } };
+  const p = prompterWith(["newkey"]);
+  assert.deepEqual(await chooseSettings(p, entry, false, { newKey: "", log: silent }), { useLocal: false, apiKey: "newkey" });
+  assert.match(p.asked[0], /Zotero API key/);
+  const skip = prompterWith([""]);
+  assert.deepEqual(await chooseSettings(skip, entry, false, { newKey: "", log: silent }), { useLocal: false, apiKey: "" }, "Enter leaves it empty — asked again next run");
+  const local = prompterWith([]);
+  await chooseSettings(local, { env: { ZOTERO_LOCAL: "true" } }, false, { newKey: "", log: silent });
+  assert.equal(local.asked.length, 0, "local mode needs no key");
+});
+
+test("chooseSettings: a key from another Claude Desktop config is offered first", async () => {
+  const otherKey = { value: "fromstore", path: "store.json" };
+  const yes = prompterWith(["y"]);
+  assert.equal((await chooseSettings(yes, { env: { ZOTERO_LOCAL: "false" } }, false, { otherKey, newKey: "", log: silent })).apiKey, "fromstore");
+  assert.match(yes.asked[0], /from store\.json/);
+  assert.ok(!yes.asked[0].includes("fromstore"), "the offered key is masked");
+  const no = prompterWith(["n", "typed"]);
+  assert.equal((await chooseSettings(no, { env: { ZOTERO_LOCAL: "false" } }, false, { otherKey, newKey: "", log: silent })).apiKey, "typed");
+  const first = prompterWith(["y", "y"]); // no entry yet: Web API? yes, use other key? yes
+  assert.deepEqual(await chooseSettings(first, undefined, false, { otherKey, newKey: "", log: silent }), { useLocal: false, apiKey: "fromstore" });
 });

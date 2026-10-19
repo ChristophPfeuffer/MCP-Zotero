@@ -49,8 +49,15 @@ Every file and the Claude Desktop entry are compared first: unchanged ones are
 left alone, and you're only asked when something would change. The Claude
 Desktop config is backed up before each write.
 
+The installer first prints which Claude Desktop config file it uses. If
+several exist (Windows: a standard and a Store install of Claude Desktop), it
+takes the one that already has the "zotero" entry; if that doesn't decide, it
+lists them (newest first) and asks.
+
 The first run asks for the install folders (Enter keeps the default), the mode
-(Web API or local Zotero app) and the API key; later runs reuse them.
+(Web API or local Zotero app) and the API key; later runs reuse them. A Web API
+entry without a key is asked for its key on every run until one is set; a key
+the "zotero" entry holds in another config file is offered first.
 `--change-locations` / `--change-settings` re-ask; `NEW_API_KEY=<key>` replaces
 the key. A previous copy somewhere else (e.g. in the vault) is reported and
 left for you to delete.
@@ -122,14 +129,14 @@ Parameters: `query` (exact, case-insensitive phrase or list of phrases — also
 matches words split by a line-break hyphen; 0 hits means the phrase doesn't
 occur), `context` (paragraphs before/after each hit, at least 1, default 1),
 `scope: "section"` (the whole chapter of each hit instead), `max_hits` (default
-10; `totalHits`/`hitPositions` always cover all), `outline` (headings with their
-first sentence, plus all tables/figures), `source` (`auto`/`file`/`index`).
+10; `totalHits`/`hitPages` always cover all), `outline` (headings with their
+first sentence, plus all tables/figures), `page` (only these pages — see below;
+alone it returns the text blocks of those pages), `source` (`auto`/`file`/`index`).
 
 Every block and element has a `status`: `original` (content and structure as in
 the source), `inferred` (content from the source, structure derived from the
 layout — check with the evidence image), `unidentified` (no interpretation,
-image only). `position` is the physical PDF page counted from 0. Text is
-normalized silently: accents stored next to their letter are put back on it
+image only). Text is normalized silently: accents stored next to their letter are put back on it
 (`J ́erˆome` → `Jérôme`), ligatures are split (`ﬁ` → `fi`).
 
 **Headings and numbering.** A numbered heading is judged by its sequence, not
@@ -149,7 +156,54 @@ whole book is used and `notes` says so.
 
 `get_document_element` returns one element (`element_id` from the outline) as
 JSON plus an image of exactly that area rendered from the PDF, or a whole page
-(`position`) — the evidence for anything `inferred`.
+(`page`) — the evidence for anything `inferred`.
+
+## Pages: `page` and `link`
+
+Every block, element, hit and annotation carries one page value and a link —
+copy both unchanged into a citation, e.g.
+`([RMD9DVWI] [p. 1](zotero://open-pdf/groups/6606399/items/LCRN49GQ?page=2&annotation=F57R3RMX))`.
+
+- `page` — how the page is cited: `p. 12`, `p. iv`, `p. IV` or `p. A-3` (the
+  printed page number; case matters, `ii` and `II` are different pages),
+  `pp. 12–13` for a paragraph that runs over a page break (APA/IEEE style: `p.`
+  for one page, `pp.` with an en dash for a range, which keeps `pp. A-1–A-3`
+  unambiguous; the link opens the first page), or `pos. 3` where
+  no printed number exists (a cover, a file without page numbers): the 3rd page
+  of the file, the same number as `page=` in the link. `notes` says when
+  `pos.` occurs.
+- `parts` — only for a paragraph over a page break: the text of each page with
+  its own `page` (`p. 12`) and `link`. A quote that stands on one page is cited
+  with that part's page, not the paragraph's range; `hitPages` likewise names
+  only the page(s) the searched words are on.
+- `link` — `zotero://open-pdf/groups/<id>/items/<attachment>?page=<N>`
+  (`…/library/items/…` in My Library), N = page of the file counted from 1;
+  annotations add `&annotation=<key>`. Web snapshots have neither.
+
+Printed numbers come from the PDF's page labels, else from the running
+heads/feet. Kinds: arabic, lower-case roman, upper-case roman, and arabic with
+a prefix as appendices are numbered after ISO 7144 / in English documents
+(Hering 2019, pp. 41, 50–52): `A-1`, `B-12`, `Glossary-1`, `Index-3` — each
+prefix is a numbering of its own. A prefix without hyphen (`A1`) is taken only
+from the PDF's own labels and only where a neighbouring page continues it, so a
+lone cover label such as Springer's `C1` stays `pos. 1`, and `DIN A1` in a foot
+is never a page number. The series are found
+separately, in sections of neighbouring pages with the same offset (a section
+needs 2 agreeing pages; a removed blank page starts a new section), in whatever
+order the document has them (e.g. `i–xii`, `1–300`, `I–XX`). A section fills
+at most 2 pages without a number of their own next to it (the first page of an
+article, chapter openings), but never a page whose own number disagrees, and
+never a value below 1 — a cover gets `pos. 1`, not `p. 0`. PDF
+labels that are only 1…N lose against running feet that say otherwise (e.g.
+journal pagination 167653…). Words and other labels get `pos. N`.
+Annotations use Zotero's own page label the same way.
+
+`page` as input (`item_fulltext`, `get_document_element`): `p. 12`, `12`,
+`p. iv`, `p. A-3`, `pos. 3`, a range (`p. 12–14`, `pp. A-1–A-5`, `pos. 2-4`) or a `link` from an earlier
+result. A printed number that occurs on several pages (e.g. a numbering that
+restarts) names all of them — each result with its own link; `pos. N` or the
+link picks exactly one. An unknown number gives an error listing the
+document's numbering, e.g. `pos. 1, p. i–xii (pos. 2–13), p. 1–300 (pos. 14–313)`.
 
 Libraries: `pdfjs-dist` (Mozilla), `@napi-rs/canvas` (rendering; prebuilt
 binaries for Windows/macOS), `parse5`. They're loaded lazily — without them the
@@ -204,9 +258,10 @@ many annotations a call fetches:
 
 Each annotation shows, when Zotero has the value:
 
-- `Page` — the printed page label (journal pagination, e.g. `345` or `iv`)
-- `Position` — the physical page in the PDF file, counted from 0
-  (`annotationPosition.pageIndex`); left out if missing or unparseable
+- `page` — `p. <Zotero's page label>` (e.g. `p. 345`, `p. iv`), or `pos. N`
+  (N-th page of the file, from `annotationPosition.pageIndex`) when the label
+  is no page number; left out if neither is known
+- `link` — opens the annotation in Zotero (see "Pages" above)
 
 Checks on every page and on the count:
 

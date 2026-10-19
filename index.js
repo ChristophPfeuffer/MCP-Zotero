@@ -24,7 +24,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
-import { buildPdfDocument, buildHtmlDocument, buildIndexDocument, search as searchDocument, outline as outlineDocument, locateChapter, restrictDocument } from "./document.js";
+import { buildPdfDocument, buildHtmlDocument, buildIndexDocument, search as searchDocument, outline as outlineDocument, locateChapter, restrictDocument, pageNumberKind, pageNumberValue as pageNumberValueOf, pageRef, pageRangeRef, resolvePages, restrictToPositions, blockJson } from "./document.js";
 import { readPdf, renderRegion, snapshotHtml, parseHtml, isZip, closePdf } from "./pdf-engine.js";
 
 const API_KEY = process.env.ZOTERO_API_KEY || "";
@@ -1295,8 +1295,8 @@ function narrowToChapter(doc, chapter, notes) {
     );
     return doc;
   }
-  notes.push(`ℹ️ Chapter located by ${loc.via}: positions ${loc.range[0]}–${loc.range[1]}.`);
-  if (!loc.titleFound) notes.push(`⚠️ The chapter title wasn't found at the start of that page range — check with get_document_element (position ${loc.range[0]}).`);
+  notes.push(`ℹ️ Chapter located by ${loc.via}: ${pageRef(doc, loc.range[0])} to ${pageRef(doc, loc.range[1])}.`);
+  if (!loc.titleFound) notes.push(`⚠️ The chapter title wasn't found at the start of that page range — check with get_document_element (page "${pageRef(doc, loc.range[0])}").`);
   return restrictDocument(doc, loc);
 }
 
@@ -1304,7 +1304,7 @@ function documentHead(attachmentKey, library, doc) {
   const out = { attachmentKey, library: libraryRef(library), source: doc.source, readingOrder: doc.readingOrder };
   if (doc.pages) out.pages = doc.pages;
   if (doc.tagged) out.tagged = true;
-  if (doc.twoColumnPages && doc.twoColumnPages.length) out.twoColumnPages = doc.twoColumnPages;
+  if (doc.twoColumnPages && doc.twoColumnPages.length) out.twoColumnPages = doc.twoColumnPages.map((p) => pageRef(doc, p));
   return out;
 }
 
@@ -1827,6 +1827,46 @@ function libraryRef(lib) {
   return ref;
 }
 
+// zotero:// link that opens a PDF attachment at a page (position counted
+// from 0; Zotero's page= counts from 1) — and at an annotation, if given.
+function pdfLink(library, attachmentKey, position, annotationKey = null) {
+  const lib = library && (library.type === "groups" || library.type === "group") ? `groups/${library.id}` : "library";
+  let url = `zotero://open-pdf/${lib}/items/${attachmentKey}?page=${position + 1}`;
+  if (annotationKey) url += `&annotation=${annotationKey}`;
+  return url;
+}
+
+// Output of item_fulltext/get_document_element with every internal
+// 'position' (0-based page index) replaced by 'page' ("p. 12" / "pos. 3")
+// and 'link'. Returns {value, usedPos} — usedPos: some page had no printed
+// number.
+function withPages(value, doc, attachmentKey, library) {
+  let usedPos = false;
+  const linkable = doc.source !== "file-html";
+  const walk = (v) => {
+    if (Array.isArray(v)) return v.map(walk);
+    if (!v || typeof v !== "object") return v;
+    const out = {};
+    for (const [k, x] of Object.entries(v)) {
+      if (k === "endPosition" && typeof v.position === "number") continue;
+      if (k === "position" && typeof x === "number") {
+        const page = pageRangeRef(doc, x, v.endPosition);
+        if (page.startsWith("pos.")) usedPos = true;
+        out.page = page;
+        if (linkable) out.link = pdfLink(library, attachmentKey, x);
+      } else {
+        out[k] = walk(x);
+      }
+    }
+    return out;
+  };
+  return { value: walk(value), usedPos };
+}
+
+const POS_NOTE =
+  "ℹ️ Pages without a printed page number (e.g. a cover, or a file without numbers) are given as 'pos. N' — " +
+  "the N-th page of the file, the same number as page= in the link.";
+
 function userRef(u) {
   if (!u || typeof u !== "object") return null;
   const ref = {};
@@ -2002,18 +2042,23 @@ async function schemaFetch(pathAndQuery) {
   return res.json();
 }
 
-// One annotation as a record. "page" is the printed page label (journal
-// pagination, e.g. "345" or "iv"); "position" the physical page in the PDF
-// file, counted from 0. Absent values are left out.
-function annotationJson(item) {
+// One annotation as a record. "page" is how the page is cited: "p. 345" /
+// "p. iv" from Zotero's page label, or "pos. N" (N-th page of the file) when
+// the label is no page number. "link" opens the annotation in Zotero (needs
+// the attachment and its library). Absent values are left out.
+function annotationJson(item, ctx = null) {
   const d = item.data || {};
   const out = { key: item.key };
   const put = (k, v) => {
     if (isFilled(v) || typeof v === "number") out[k] = v;
   };
   put("type", d.annotationType);
-  put("page", d.annotationPageLabel);
-  put("position", annotationPositionIndex(d));
+  const position = annotationPositionIndex(d);
+  const label = d.annotationPageLabel;
+  const kind = pageNumberKind(label, { fromPdf: true });
+  if (kind && pageNumberValueOf(label, kind) >= 1) put("page", `p. ${label}`);
+  else if (position !== null) put("page", `pos. ${position + 1}`);
+  if (ctx && position !== null) put("link", pdfLink(ctx.library, ctx.attachmentKey, position, item.key));
   put("color", d.annotationColor);
   put("text", d.annotationText);
   put("comment", d.annotationComment);
@@ -2336,14 +2381,19 @@ defineTool(
       "matches words split by a line-break hyphen): 0 hits means the phrase does not occur in the text — " +
       "it doesn't find synonyms. Each hit is a whole paragraph with at least one paragraph before and " +
       "after ('context', more on request), or with scope 'section' the whole chapter it belongs to. " +
-      "'totalHits' and 'hitPositions' always cover all hits. 'outline' gives the headings with the first " +
-      "sentence after each, plus all detected tables/figures — use it to decide where to read.\n" +
+      "'totalHits' and 'hitPages' always cover all hits. 'outline' gives the headings with the first " +
+      "sentence after each, plus all detected tables/figures — use it to decide where to read. 'page' " +
+      "restricts query/outline to those pages; alone it returns the text blocks of those pages.\n" +
       "Every block/element has a 'status': 'original' (content and structure as in the source), " +
       "'inferred' (content from the source, structure derived from the layout — e.g. a paragraph joined " +
       "across a column or page break, a heading found by its font, a table grid from aligned text, a " +
       "figure area from drawn lines; check with get_document_element's image), 'unidentified' (no " +
-      "interpretation possible, image only). 'position' is the physical page in the PDF counted from 0 " +
-      "(none for web snapshots). Text is normalized: accents that older PDFs store next to the letter " +
+      "interpretation possible, image only). Every block/element/hit carries 'page' — how to cite it: " +
+      "'p. 12' / 'p. iv' / 'p. IV' / 'p. A-3' (one printed page; case matters), 'pp. 12–13' for a paragraph over a page " +
+      "break (the link opens its first page; its 'parts' give each page's text with its own 'p.' page and link — cite " +
+      "a quote from one part with that part's page), or 'pos. 3' (3rd page of the " +
+      "file, where no printed number exists, e.g. a cover) — and 'link', a zotero:// link that opens that " +
+      "page; copy both unchanged into a citation. Web snapshots have neither. Text is normalized: accents that older PDFs store next to the letter " +
       "are put back on it (J ́erˆome -> Jérôme), ligatures are split (ﬁ -> fi). Document-level messages " +
       "(partial index, missing file, …) are always in 'notes'.",
     inputSchema: {
@@ -2371,6 +2421,16 @@ defineTool(
         .describe("'paragraph' (default): hit + context. 'section': the whole chapter of each hit."),
       max_hits: z.number().int().positive().optional().describe("Hits to return in full (default 10); totalHits counts all."),
       outline: z.boolean().optional().describe("Return the document outline (headings, first sentences, tables/figures)."),
+      page: z
+        .string()
+        .trim()
+        .min(1)
+        .optional()
+        .describe(
+          "Only these pages: 'p. 12', '12', 'p. iv', 'p. A-3', 'pos. 3', a range ('p. 12–14', 'pp. A-1–A-5', 'pos. 2-4') or a page link " +
+            "from an earlier result. A printed number that occurs on several pages names all of them (each " +
+            "result has its own link; use 'pos. N' or the link to pick one)."
+        ),
       source: z
         .enum(["auto", "file", "index"])
         .optional()
@@ -2378,9 +2438,9 @@ defineTool(
       ...libraryParams,
     },
   },
-  async ({ item_key, query, context, scope, max_hits, outline, source, library_type, library_id }) => {
+  async ({ item_key, query, context, scope, max_hits, outline, page, source, library_type, library_id }) => {
     const target = await resolveReadable(item_key, library_type, library_id);
-    if (query === undefined && !outline && !target.chapter && target.attachmentKey === item_key.trim()) {
+    if (query === undefined && !outline && page === undefined && !target.chapter && target.attachmentKey === item_key.trim()) {
       const result = await resolveFullText(item_key, library_type, library_id);
       return { content: [{ type: "text", text: formatFullTextResult(result, item_key) }] };
     }
@@ -2388,7 +2448,19 @@ defineTool(
     const loaded = await loadDocument(key, pinnedLibrary(target.library).library_type, pinnedLibrary(target.library).library_id, { source: source || "auto" });
     const notes = [...target.notes, ...loaded.notes];
     let doc = loaded.doc;
-    if (target.chapter) doc = narrowToChapter(doc, target.chapter, notes);
+    if (page !== undefined) {
+      const r = resolvePages(doc, page, { attachmentKey: key });
+      if (r.ambiguous.length) notes.push(`ℹ️ ${r.ambiguous.map((l) => `"${l}"`).join(", ")} is printed on several pages — all of them are used; each result has its own link.`);
+      if (target.chapter) notes.push("ℹ️ 'page' given — the book is read at those pages, not narrowed to the chapter.");
+      doc = restrictToPositions(doc, r.positions, `page ${page}`);
+    } else if (target.chapter) doc = narrowToChapter(doc, target.chapter, notes);
+    if (query === undefined && !outline && page !== undefined) {
+      const out = { ...documentHead(key, loaded.library, doc), part: doc.part, blocks: doc.blocks.map(blockJson) };
+      const conv = withPages(out, doc, key, loaded.library);
+      if (conv.usedPos) notes.push(POS_NOTE);
+      if (notes.length) conv.value.notes = notes;
+      return jsonResult(conv.value);
+    }
     if (query === undefined && !outline) {
       // plain text of the resolved item (e.g. a chapter read from its book)
       const text = doc.blocks.map((b) => b.text).join("\n\n");
@@ -2405,8 +2477,10 @@ defineTool(
       delete r.notes;
       Object.assign(out, { query: terms }, r);
     }
-    if (notes.length) out.notes = notes;
-    return jsonResult(out);
+    const conv = withPages(out, doc, key, loaded.library);
+    if (conv.usedPos || (out.hitPages || []).some((p) => p.startsWith("pos."))) notes.push(POS_NOTE);
+    if (notes.length) conv.value.notes = notes;
+    return jsonResult(conv.value);
   }
 );
 
@@ -2417,20 +2491,22 @@ defineTool(
     description:
       "Evidence for item_fulltext results. With element_id (from item_fulltext's outline): the element " +
       "as JSON (kind, status, caption if one is next to it, table rows, text inside a figure) plus an " +
-      "image of exactly that area rendered from the original PDF. With position: an image of that whole " +
-      "page (physical page counted from 0) — to check reading order, columns or a table. Images cost " +
+      "image of exactly that area rendered from the original PDF. With page ('p. 12', 'p. iv', 'pos. 3' or a " +
+      "page link from an earlier result): an image of that whole page — to check reading order, columns or " +
+      "a table; a printed number that occurs on several pages renders each of them (at most 4), every image " +
+      "with its own 'page' and 'link'. Images cost " +
       "tokens (about width×height/750), so ask only for what you need to check. Web snapshots have no " +
       "pages and no rendering; their tables/images are already exact ('original').",
     inputSchema: {
       attachment_key: z.string().trim().min(1).describe("The Zotero attachment item key"),
       element_id: z.string().trim().min(1).optional().describe("e.g. 'e3' from item_fulltext's outline"),
-      position: z.number().int().nonnegative().optional().describe("Physical page, counted from 0 — render the whole page"),
+      page: z.string().trim().min(1).optional().describe("'p. 12', 'p. iv', 'p. A-3', 'pos. 3' or a page link — render the whole page"),
       ...libraryParams,
     },
   },
-  async ({ attachment_key, element_id, position, library_type, library_id }) => {
-    if ((element_id === undefined) === (position === undefined)) {
-      throw new Error("Pass exactly one of 'element_id' or 'position'.");
+  async ({ attachment_key, element_id, page, library_type, library_id }) => {
+    if ((element_id === undefined) === (page === undefined)) {
+      throw new Error("Pass exactly one of 'element_id' or 'page'.");
     }
     const target = await resolveReadable(attachment_key, library_type, library_id);
     const key = target.attachmentKey;
@@ -2453,13 +2529,21 @@ defineTool(
       }
     } else {
       if (!handle) throw new Error("Pages can only be rendered for PDFs.");
-      if (position >= doc.pages) throw new Error(`The PDF has ${doc.pages} pages (positions 0–${doc.pages - 1}).`);
-      const img = await renderRegion(handle, position, null);
-      out.evidence = { kind: "rendered page", width: img.width, height: img.height, position };
-      content.push(imageBlock(img.png));
+      const r = resolvePages(doc, page, { attachmentKey: key });
+      const MAX_RENDER = 4;
+      if (r.ambiguous.length) notes.push(`ℹ️ ${r.ambiguous.map((l) => `"${l}"`).join(", ")} is printed on several pages — each is rendered.`);
+      if (r.positions.length > MAX_RENDER) notes.push(`⚠️ ${r.positions.length} pages match; the first ${MAX_RENDER} are rendered — narrow 'page'.`);
+      out.evidence = [];
+      for (const position of r.positions.slice(0, MAX_RENDER)) {
+        const img = await renderRegion(handle, position, null);
+        out.evidence.push({ kind: "rendered page", width: img.width, height: img.height, position });
+        content.push(imageBlock(img.png));
+      }
     }
-    if (notes.length) out.notes = notes;
-    return { content: [{ type: "text", text: JSON.stringify(out) }, ...content] };
+    const conv = withPages(out, doc, key, library);
+    if (conv.usedPos) notes.push(POS_NOTE);
+    if (notes.length) conv.value.notes = notes;
+    return { content: [{ type: "text", text: JSON.stringify(conv.value) }, ...content] };
   }
 );
 
@@ -2475,8 +2559,9 @@ defineTool(
       "then fetches all of them, 100 per request. If Zotero doesn't report a count, it fetches " +
       "at most max_annotations (default 500) and asks whether to continue if more may exist. " +
       "Returns JSON: {library, attachmentKey, status, notes, annotations}. Each annotation has " +
-      "key, type, 'page' (the printed page label, e.g. journal pagination), 'position' (the " +
-      "physical page in the PDF file, counted from 0), color, text, comment, tags, dateAdded — " +
+      "key, type, 'page' (how to cite it: 'p. 345' / 'p. iv' / 'p. A-3' from Zotero's page label, or 'pos. N' — " +
+      "the N-th page of the file — where the label is no page number), 'link' (zotero:// link that opens " +
+      "the annotation; copy 'page' and 'link' unchanged into a citation), color, text, comment, tags, dateAdded — " +
       "absent values are left out. Annotations are in document order. Read 'notes' first: " +
       "they say whether the list is complete and, if not, how to continue.",
     inputSchema: {
@@ -2524,7 +2609,7 @@ defineTool(
       attachmentKey: attachment_key.trim(),
       status,
       notes: toNotes(annotationFetchStatus(result, attachment_key.trim())),
-      annotations: annotations.map(annotationJson),
+      annotations: annotations.map((a) => annotationJson(a, { library, attachmentKey: attachment_key.trim() })),
     };
     if (annotations.length === 0) {
       out.notes.push("ℹ️ No annotations: either there are none, or this key isn't a PDF attachment (try get_children first).");
@@ -2774,6 +2859,8 @@ export {
   missingFieldNotes,
   lookupProperty,
   annotationJson,
+  pdfLink,
+  withPages,
   childJson,
   libraryRef,
   listByAddedJson,
