@@ -9,11 +9,29 @@ Double-click the launcher for your system (same folder as `install.js`):
 - **macOS:** `installMAC.command` (if macOS blocks it: open Terminal, type
   `bash `, drag the file in, press Enter)
 
-The launcher uses a Node.js 22+ from PATH (macOS also Homebrew/nvm). If there is
-none, it re-uses or downloads one into `%LOCALAPPDATA%\node` (macOS:
-`~/Library/Application Support/node`) — only the build for this system, newest
-LTS, SHA-256 verified, no admin rights. This folder is shared with the Obsidian
-MCP installer. `MCP_NODE_CHANNEL=current` picks the newest Current release;
+The launcher picks Node.js by three rules (minimum for this installer: 22.13, required by `pdfjs-dist` for the PDF analysis):
+
+1. a new-enough copy in the shared Node folder `%LOCALAPPDATA%\node` (macOS:
+   `~/Library/Application Support/node`) is used;
+2. a too-old copy there is replaced: the newest LTS is downloaded, Claude
+   Desktop is re-pointed to it, then the old copy is deleted (kept if
+   re-pointing fails);
+3. with no copy there, an installed Node.js (PATH, Program Files/nvm-windows;
+   macOS: Homebrew/nvm) is used if it passes a compatibility test (version,
+   npm, the installer tests); otherwise the newest LTS is downloaded into the
+   shared folder.
+
+Why: each run decides from what is on disk and its own minimum, so installers
+with different minimums can share the folder without a remembered choice that
+one installer could undo for the others. A too-old shared copy is replaced
+rather than swapped for an installed Node.js because the shared folder only
+changes when an installer changes it, while an installed Node.js can be
+upgraded, moved or removed by its own installer. Other installers may run the
+same Node.js; when a copy is replaced, only Claude Desktop entries are
+re-pointed.
+
+Downloads: only the build for this system, SHA-256 verified, no admin rights.
+`MCP_NODE_CHANNEL=current` picks the newest Current release;
 `MCP_NO_NODE_DOWNLOAD=1` disables the download.
 
 `install.js` then:
@@ -37,8 +55,10 @@ The first run asks for the install folders (Enter keeps the default), the mode
 the key. A previous copy somewhere else (e.g. in the vault) is reported and
 left for you to delete.
 
-The shared helpers are in `installer/install-lib.cjs` — keep it identical to the
-copy in the Obsidian repo.
+The files in `installer/` and both launchers are shared: identical copies ship
+with every installer that uses the shared Node folder (the launchers differ
+only in `MIN_NODE`). Change them in one repository, then copy the change to the
+others.
 
 If Zotero can't be reached, tool errors say why (e.g. "the Zotero desktop app
 does not seem to be running", DNS, TLS or timeout problems) instead of
@@ -205,3 +225,6 @@ Checks on every page and on the count:
 ```
 node --test
 ```
+
+Launcher scenarios (the Node.js rules above, in a throw-away folder): double-click
+`testMAC.command` / `testWIN.cmd`, or `npm run test:launcher` (macOS/Linux).
