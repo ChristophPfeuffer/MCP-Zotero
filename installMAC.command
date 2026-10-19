@@ -3,7 +3,7 @@
 # Double-click launcher for the Zotero MCP installer (install.js) on macOS.
 # Keep it in the same folder as install.js.
 #
-# 1) Uses a Node.js 20+ from PATH, Homebrew or nvm if there is one.
+# 1) Uses a Node.js 22+ from PATH, Homebrew or nvm if there is one.
 # 2) Otherwise re-uses, or downloads, a private copy in
 #      ~/Library/Application Support/node
 #    shared by the Zotero MCP, Obsidian plugin and Obsidian bridge installers. Only the build for
@@ -16,7 +16,7 @@
 # If double-clicking is blocked by macOS, open Terminal, type `bash `, drag this
 # file into the window and press Enter.
 
-MIN_NODE=20
+MIN_NODE=22
 NODE_CHANNEL="${MCP_NODE_CHANNEL:-lts}"
 NODE_BASE_URL="https://nodejs.org/download/release"
 NODE_HOME_DIR="$HOME/Library/Application Support/node"

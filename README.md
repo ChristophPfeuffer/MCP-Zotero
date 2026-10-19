@@ -9,7 +9,7 @@ Double-click the launcher for your system (same folder as `install.js`):
 - **macOS:** `installMAC.command` (if macOS blocks it: open Terminal, type
   `bash `, drag the file in, press Enter)
 
-The launcher uses a Node.js 20+ from PATH (macOS also Homebrew/nvm). If there is
+The launcher uses a Node.js 22+ from PATH (macOS also Homebrew/nvm). If there is
 none, it re-uses or downloads one into `%LOCALAPPDATA%\node` (macOS:
 `~/Library/Application Support/node`) — only the build for this system, newest
 LTS, SHA-256 verified, no admin rights. This folder is shared with the Obsidian
@@ -20,7 +20,7 @@ MCP installer. `MCP_NODE_CHANNEL=current` picks the newest Current release;
 
 1. runs `npm ci` (if needed) and the test suite in this repo — nothing is
    installed if a test fails;
-2. installs `index.js`, `package.json` and `package-lock.json` to
+2. installs `index.js`, `document.js`, `pdf-engine.js`, `package.json` and `package-lock.json` to
    `%LOCALAPPDATA%\zotero-mcp` (macOS: `~/Library/Application Support/zotero-mcp`)
    and runs `npm ci --omit=dev` there when the dependencies changed. The repo
    is only the source;
@@ -75,6 +75,66 @@ Three levels for items (`search_items`, `list_items_by_added`, `item_metadata`):
 `list_item_fields` shows which fields exist (all, or per `item_type` with its
 creator roles). With `locale` (e.g. `de-DE`) it also returns Zotero's display
 names in that language.
+
+## Full text: search, outline, evidence (`item_fulltext`, `get_document_element`)
+
+`item_fulltext` without extra parameters returns Zotero's text index as before
+(plain text with an indexing status line). With `query` or `outline: true` it
+downloads the original file and analyses it, answering in JSON:
+
+- **Download:** `GET …/items/<attachment>/file`. Zotero redirects to its file
+  storage; that request is made **without** the API key. Files are cached by MD5
+  in `cache/` next to `index.js`; the MD5 is checked against Zotero's metadata.
+- **PDF (pdf.js):** text with positions and fonts → columns (gutter), reading
+  order (left column, then right; full-width rows like titles and wide tables
+  in between), footnotes and running heads/page numbers kept out of the text
+  flow, paragraphs, headings (by font size/weight/numbering), tables (rows of
+  aligned cells — no caption needed), images (embedded image objects) and
+  drawings (areas of drawn lines). Text inside a figure belongs to the figure,
+  not to the paragraphs.
+- **Web snapshots (parse5):** headings, paragraphs, tables, images straight from
+  the HTML (also from Zotero's ZIP snapshots). No page numbers.
+- **Fallback:** no stored file, a link-only attachment, or a file that can't be
+  analysed → Zotero's text index, with the reason in `notes`. Zotero's own
+  messages (partial index, …) are always passed on.
+
+Parameters: `query` (exact, case-insensitive phrase or list of phrases — also
+matches words split by a line-break hyphen; 0 hits means the phrase doesn't
+occur), `context` (paragraphs before/after each hit, at least 1, default 1),
+`scope: "section"` (the whole chapter of each hit instead), `max_hits` (default
+10; `totalHits`/`hitPositions` always cover all), `outline` (headings with their
+first sentence, plus all tables/figures), `source` (`auto`/`file`/`index`).
+
+Every block and element has a `status`: `original` (content and structure as in
+the source), `inferred` (content from the source, structure derived from the
+layout — check with the evidence image), `unidentified` (no interpretation,
+image only). `position` is the physical PDF page counted from 0. Text is
+normalized silently: accents stored next to their letter are put back on it
+(`J ́erˆome` → `Jérôme`), ligatures are split (`ﬁ` → `fi`).
+
+**Headings and numbering.** A numbered heading is judged by its sequence, not
+its label alone: `C.` after `A.`/`B.` is the third section (not Roman 100),
+levels follow the nesting of the open sequences (`I.` → `A.` → `1)`), dotted
+numbers (`1.2`, `A.1`) their depth. A label that neither continues nor starts a
+sequence, on a line without other heading cues (size, bold), is treated as text.
+
+**Items instead of attachments.** `item_key` can also be a parent item: its PDF
+(else web snapshot) is used. A **book section without its own file** is read
+from its book — found via Zotero's "Related" link, else a book with the same
+ISBN or title in the accessible libraries — and narrowed to the chapter by its
+page range (the PDF's page labels, else printed page numbers in the running
+heads), else by its title as a heading. How it was resolved and located is
+in `resolvedFrom`, `part` and `notes`; if the chapter can't be located, the
+whole book is used and `notes` says so.
+
+`get_document_element` returns one element (`element_id` from the outline) as
+JSON plus an image of exactly that area rendered from the PDF, or a whole page
+(`position`) — the evidence for anything `inferred`.
+
+Libraries: `pdfjs-dist` (Mozilla), `@napi-rs/canvas` (rendering; prebuilt
+binaries for Windows/macOS), `parse5`. They're loaded lazily — without them the
+server still runs and `item_fulltext` falls back to the index. Needs Node.js
+22.13+ (pdf.js).
 
 ## Filtering by date added / added by
 

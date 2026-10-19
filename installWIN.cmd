@@ -4,7 +4,7 @@ setlocal EnableExtensions
 rem Double-click launcher for the Zotero MCP installer (install.js) on
 rem Windows. Keep it in the same folder as install.js.
 rem
-rem 1) Uses Node.js from PATH if it is version 20 or newer.
+rem 1) Uses Node.js from PATH if it is version 22 or newer.
 rem 2) Otherwise re-uses, or downloads, a private copy in
 rem      %LOCALAPPDATA%\node
 rem    shared by the Zotero MCP, Obsidian plugin and Obsidian bridge installers. Only the build
@@ -17,16 +17,16 @@ rem    below the marker line.
 rem 3) Runs `node install.js` and keeps the window open so you can read it.
 
 cd /d "%~dp0"
-set "MIN_NODE=20"
+set "MIN_NODE=22"
 
 call :nodeok
 if not errorlevel 1 goto run
-if defined NODE_MAJOR echo Node.js on PATH is version %NODE_MAJOR%; this installer needs 20 or newer.
+if defined NODE_MAJOR echo Node.js on PATH is version %NODE_MAJOR%; this installer needs 22 or newer.
 
 if "%MCP_NO_NODE_DOWNLOAD%"=="1" goto nonode
 
 echo.
-echo Setting up Node.js 20+ in
+echo Setting up Node.js 22+ in
 echo   %LOCALAPPDATA%\node
 echo ^(no admin rights needed; set MCP_NO_NODE_DOWNLOAD=1 to skip this^)
 echo.
@@ -60,9 +60,9 @@ exit /b 1
 
 :nonode
 echo.
-echo Node.js 20 or newer not found.
+echo Node.js 22 or newer not found.
 echo.
-echo Install Node.js ^(version 20 or newer^) from:
+echo Install Node.js ^(version 22 or newer^) from:
 echo   https://nodejs.org
 echo.
 echo Then run this file again.
@@ -72,7 +72,7 @@ goto fail
 echo.
 echo Could not set up Node.js automatically.
 echo.
-echo Install Node.js ^(version 20 or newer^) from:
+echo Install Node.js ^(version 22 or newer^) from:
 echo   https://nodejs.org
 echo.
 echo Then run this file again.

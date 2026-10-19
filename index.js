@@ -19,8 +19,13 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { pathToFileURL } from "node:url";
+import { pathToFileURL, fileURLToPath } from "node:url";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
+import { buildPdfDocument, buildHtmlDocument, buildIndexDocument, search as searchDocument, outline as outlineDocument, locateChapter, restrictDocument } from "./document.js";
+import { readPdf, renderRegion, snapshotHtml, parseHtml, isZip, closePdf } from "./pdf-engine.js";
 
 const API_KEY = process.env.ZOTERO_API_KEY || "";
 const USE_LOCAL = (process.env.ZOTERO_LOCAL || "false").toLowerCase() === "true";
@@ -1059,6 +1064,252 @@ function annotationFetchStatus(r, attachmentKey = null) {
   return lines.join("\n");
 }
 
+// ---------------------------------------------------------------------------
+// Original attachment files for item_fulltext: download, cache, analyse.
+//
+// The file comes from Zotero's /file endpoint. Zotero answers with a redirect
+// to its file storage; that second request is made WITHOUT the API key (the
+// key is only ever sent to Zotero's API). Files are cached by their MD5 in
+// CACHE_DIR, analysed documents are kept in memory for the last few files.
+// Any failure falls back to Zotero's text index, and the reason is reported.
+// ---------------------------------------------------------------------------
+
+const CACHE_DIR = process.env.ZOTERO_MCP_CACHE || join(dirname(fileURLToPath(import.meta.url)), "cache");
+const PARSED_CACHE_SIZE = 3;
+const parsedCache = new Map();
+
+function rememberParsed(key, entry) {
+  parsedCache.delete(key);
+  parsedCache.set(key, entry);
+  while (parsedCache.size > PARSED_CACHE_SIZE) {
+    const [oldKey, old] = parsedCache.entries().next().value;
+    parsedCache.delete(oldKey);
+    if (old.handle) Promise.resolve(closePdf(old.handle)).catch(() => {});
+  }
+}
+
+const firstLine = (e) => String((e && e.message) || e).split("\n")[0];
+
+async function fetchAttachmentFile(attachmentKey, library_type, library_id) {
+  const key = requireNonBlank(attachmentKey, "attachment_key");
+  const { data: item, library } = await fetchAcrossLibraries(`/items/${encodeURIComponent(key)}?format=json`, library_type, library_id);
+  const d = item.data || {};
+  if (d.itemType !== "attachment") {
+    throw new Error(`'${key}' is a ${d.itemType}, not an attachment — use get_children to find its attachment key.`);
+  }
+  if (d.linkMode === "linked_url") {
+    return { item, library, unavailable: "the attachment is only a link to a web page, there is no stored file" };
+  }
+  const ext = d.contentType === "application/pdf" ? "pdf" : /html/i.test(d.contentType || "") ? "html" : "bin";
+  const cacheFile = d.md5 ? join(CACHE_DIR, `${d.md5}.${ext}`) : null;
+  if (cacheFile && existsSync(cacheFile)) return { item, library, bytes: readFileSync(cacheFile), notes: [] };
+
+  const url = `${BASE_URL}/${library.type}/${encodeURIComponent(library.id)}/items/${encodeURIComponent(key)}/file`;
+  const headers = {};
+  if (!USE_LOCAL && API_KEY) headers["Zotero-API-Key"] = API_KEY;
+  const res = await zoteroFetch(url, { headers, redirect: "manual" });
+  let bytes;
+  if (res.status >= 300 && res.status < 400) {
+    const loc = res.headers.get("location");
+    if (!loc) throw new Error(`Zotero redirected the download of '${key}' without a target.`);
+    if (loc.startsWith("file:")) {
+      bytes = readFileSync(fileURLToPath(loc));
+    } else {
+      const r2 = await zoteroFetch(loc); // file storage — no API key here
+      if (!r2.ok) throw new Error(`Downloading the file of '${key}' failed: HTTP ${r2.status} from the file storage.`);
+      bytes = Buffer.from(await r2.arrayBuffer());
+    }
+  } else if (res.ok) {
+    bytes = Buffer.from(await res.arrayBuffer());
+  } else if (res.status === 404) {
+    return { item, library, unavailable: "Zotero has no stored file for this attachment (e.g. a linked local file, or not synced)" };
+  } else {
+    const body = await res.text().catch(() => "");
+    throw buildApiError(url, res.status, res.statusText, body);
+  }
+
+  const notes = [];
+  const md5 = createHash("md5").update(bytes).digest("hex");
+  const zipped = isZip(bytes);
+  if (d.md5 && md5 !== d.md5 && !zipped) notes.push(`⚠️ The downloaded file's MD5 (${md5}) differs from Zotero's (${d.md5}).`);
+  if (cacheFile && (md5 === d.md5 || zipped)) {
+    try {
+      mkdirSync(CACHE_DIR, { recursive: true });
+      writeFileSync(cacheFile, bytes);
+    } catch {
+      // cache is an optimisation only
+    }
+  }
+  return { item, library, bytes, notes };
+}
+
+// The analysed document for an attachment. source: "auto" (file if possible,
+// else Zotero's index), "file" (file or error), "index" (index only).
+async function loadDocument(attachmentKey, library_type, library_id, { source = "auto" } = {}) {
+  const key = requireNonBlank(attachmentKey, "attachment_key");
+  const notes = [];
+  if (source !== "index") {
+    let file = null;
+    try {
+      file = await fetchAttachmentFile(key, library_type, library_id);
+    } catch (e) {
+      if (source === "file") throw e;
+      notes.push(`ℹ️ Original file not available (${firstLine(e)}) — using Zotero's text index.`);
+    }
+    if (file && file.unavailable) {
+      if (source === "file") throw new Error(`No original file: ${file.unavailable}.`);
+      notes.push(`ℹ️ No original file: ${file.unavailable} — using Zotero's text index.`);
+      file = null;
+    }
+    if (file) {
+      notes.push(...file.notes);
+      const d = file.item.data || {};
+      const cacheKey = `${file.library.type}/${file.library.id}/${key}/${d.md5 || ""}`;
+      const cached = parsedCache.get(cacheKey);
+      if (cached) return { ...cached, notes };
+      try {
+        let doc;
+        let handle = null;
+        const isPdf = d.contentType === "application/pdf" || file.bytes.subarray(0, 5).toString("latin1") === "%PDF-";
+        if (isPdf) {
+          const r = await readPdf(file.bytes);
+          doc = buildPdfDocument(r.pages, { tagged: r.tagged, pageLabels: r.pageLabels });
+          handle = r.handle;
+          if (doc.blocks.length === 0) notes.push("⚠️ The PDF has no text layer (scanned?) — only images can be shown; Zotero's index has no text either unless OCR was run.");
+        } else if (/html/i.test(d.contentType || "")) {
+          doc = buildHtmlDocument(await parseHtml(snapshotHtml(file.bytes, d.filename)));
+        } else {
+          throw new Error(`no reader for content type '${d.contentType}'`);
+        }
+        const entry = { doc, handle, library: file.library };
+        rememberParsed(cacheKey, entry);
+        return { ...entry, notes };
+      } catch (e) {
+        if (source === "file") throw e;
+        notes.push(`ℹ️ Couldn't analyse the original file (${firstLine(e)}) — using Zotero's text index.`);
+      }
+    }
+  }
+  const r = await resolveFullText(key, library_type, library_id);
+  if (r.status !== "content") throw new Error(formatFullTextResult(r, key));
+  notes.push(indexingStatusLine(r));
+  notes.push("ℹ️ Reading order is Zotero's index order; it can differ from the page layout (columns, footnotes, tables).");
+  return { doc: buildIndexDocument(r.content), handle: null, library: r.library, notes };
+}
+
+// ---------------------------------------------------------------------------
+// Which file to read for an item key: the attachment itself, the attachment
+// of a parent item, or — for a book section without its own file — the book's
+// file, narrowed to the chapter.
+// ---------------------------------------------------------------------------
+
+const pinnedLibrary = (lib) => ({ library_type: lib.type === "groups" ? "group" : "user", library_id: String(lib.id) });
+
+// ISBNs in a field (it can hold several, with or without hyphens).
+function isbnSet(field) {
+  return new Set(String(field || "").toUpperCase().replace(/(\d)[-\u2010-\u2013](?=[\dX])/g, "$1").match(/\b(?:97[89]\d{10}|\d{9}[\dX])\b/g) || []);
+}
+const looseEq = (a, b) => String(a || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim() === String(b || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+// The best readable attachment of an item: a stored PDF, else a web snapshot.
+async function readableAttachment(parentKey, library) {
+  const children = await singleFetch(library.type, library.id, `/items/${encodeURIComponent(parentKey)}/children?format=json&limit=100`);
+  const atts = children.filter((c) => c.data && c.data.itemType === "attachment" && c.data.linkMode !== "linked_url");
+  const pick = atts.find((c) => c.data.contentType === "application/pdf") || atts.find((c) => /html/i.test(c.data.contentType || ""));
+  return pick ? { key: pick.key, title: pick.data.title || pick.data.filename || "", contentType: pick.data.contentType } : null;
+}
+
+// The book a book section belongs to: Zotero's "Related" link first, then a
+// book in the same (then any accessible) library with the same ISBN or title.
+async function findBookOf(section, library) {
+  const d = section.data || {};
+  const rel = d.relations && d.relations["dc:relation"];
+  for (const uri of rel ? [].concat(rel) : []) {
+    const k = String(uri).split("/").pop();
+    try {
+      const it = await singleFetch(library.type, library.id, `/items/${encodeURIComponent(k)}?format=json`);
+      if (it && it.data && it.data.itemType === "book") return { book: it, library, via: "Zotero 'Related' link" };
+    } catch {
+      // related item not readable here
+    }
+  }
+  if (!d.bookTitle && !d.ISBN) return null;
+  const wantIsbn = isbnSet(d.ISBN);
+  const libs = [library, ...(await getAccessibleLibraries()).filter((l) => !(l.type === library.type && String(l.id) === String(library.id)))];
+  for (const lib of libs) {
+    const query = d.bookTitle || [...wantIsbn][0];
+    const params = new URLSearchParams({ itemType: "book", q: query, qmode: d.bookTitle ? "titleCreatorYear" : "everything", format: "json", limit: "25" });
+    let books = [];
+    try {
+      books = await singleFetch(lib.type, lib.id, `/items?${params}`);
+    } catch {
+      continue;
+    }
+    const byIsbn = wantIsbn.size ? books.find((b) => [...isbnSet(b.data.ISBN)].some((x) => wantIsbn.has(x))) : null;
+    if (byIsbn) return { book: byIsbn, library: lib, via: "same ISBN" };
+    const byTitle = d.bookTitle ? books.find((b) => looseEq(b.data.title, d.bookTitle)) : null;
+    if (byTitle) return { book: byTitle, library: lib, via: "same book title" };
+  }
+  return null;
+}
+
+async function resolveReadable(itemKey, library_type, library_id) {
+  const key = requireNonBlank(itemKey, "item_key");
+  const { data: item, library } = await fetchAcrossLibraries(`/items/${encodeURIComponent(key)}?format=json`, library_type, library_id);
+  const d = item.data || {};
+  if (d.itemType === "attachment") return { attachmentKey: key, library, notes: [] };
+  const own = await readableAttachment(key, library);
+  if (own) {
+    return { attachmentKey: own.key, library, notes: [`ℹ️ '${key}' is a ${d.itemType}; reading its attachment '${own.key}'${own.title ? ` (${own.title})` : ""}.`] };
+  }
+  if (d.itemType === "bookSection") {
+    const found = await findBookOf(item, library);
+    if (!found) {
+      throw new Error(
+        `'${key}' (book section "${d.title || ""}") has no attachment, and no book "${d.bookTitle || "?"}"` +
+          `${d.ISBN ? ` (ISBN ${d.ISBN})` : ""} was found in the accessible libraries to read it from.`
+      );
+    }
+    const att = await readableAttachment(found.book.key, found.library);
+    if (!att) {
+      throw new Error(`'${key}' (book section) has no attachment; its book '${found.book.key}' ("${found.book.data.title}") was found (${found.via}) but has no attachment either.`);
+    }
+    return {
+      attachmentKey: att.key,
+      library: found.library,
+      chapter: { title: d.title || "", pages: d.pages || "" },
+      resolvedFrom: { sectionKey: key, bookKey: found.book.key, bookTitle: found.book.data.title, via: found.via },
+      notes: [`ℹ️ '${key}' (book section) has no attachment; reading it from the book "${found.book.data.title}" ('${found.book.key}', found by ${found.via}), attachment '${att.key}'.`],
+    };
+  }
+  throw new Error(`'${key}' is a ${d.itemType} without a stored PDF or web-page attachment.`);
+}
+
+// Narrows a book document to the chapter, with notes on how.
+function narrowToChapter(doc, chapter, notes) {
+  const loc = locateChapter(doc, chapter);
+  if (!loc) {
+    notes.push(
+      `⚠️ The chapter "${chapter.title}"${chapter.pages ? ` (pages ${chapter.pages})` : ""} couldn't be located in the book ` +
+        "(no matching page labels, no heading with its title) — the whole book is used."
+    );
+    return doc;
+  }
+  notes.push(`ℹ️ Chapter located by ${loc.via}: positions ${loc.range[0]}–${loc.range[1]}.`);
+  if (!loc.titleFound) notes.push(`⚠️ The chapter title wasn't found at the start of that page range — check with get_document_element (position ${loc.range[0]}).`);
+  return restrictDocument(doc, loc);
+}
+
+function documentHead(attachmentKey, library, doc) {
+  const out = { attachmentKey, library: libraryRef(library), source: doc.source, readingOrder: doc.readingOrder };
+  if (doc.pages) out.pages = doc.pages;
+  if (doc.tagged) out.tagged = true;
+  if (doc.twoColumnPages && doc.twoColumnPages.length) out.twoColumnPages = doc.twoColumnPages;
+  return out;
+}
+
+const imageBlock = (png) => ({ type: "image", data: png.toString("base64"), mimeType: "image/png" });
+
 // Resolves the `limit` search parameter, defaulting to 10. Validates
 // explicitly rather than `limit || 10`, which would silently coerce a
 // deliberately-passed 0 into the default — 0 is falsy in JS, so that bug
@@ -2073,24 +2324,142 @@ defineTool(
 defineTool(
   "item_fulltext",
   {
-    title: "Get item full text",
+    title: "Get item full text — whole, searched, or as an outline",
     description:
-      "Get the indexed full-text content of a Zotero attachment item (e.g. PDF text), " +
-      "if Zotero has built a full-text index for it. Pass the attachment's item key. " +
-      "By default checks every accessible library. The returned text is always prefixed " +
-      "with a one-line indexing status: ⚠️ if the source was only partially indexed " +
-      "(exceeded Zotero's configured page/character indexing limit), ℹ️ confirming full " +
-      "coverage if it was, or ℹ️ noting that Zotero's API reported no indexing extent at " +
-      "all (in which case a long, abruptly-ending result should be treated as possibly " +
-      "incomplete). Check this line before treating the content as the complete document.",
+      "Text of a Zotero attachment (PDF or web snapshot). Pass the attachment's item key. " +
+      "Without query/outline: Zotero's whole full-text index as plain text, prefixed with a one-line " +
+      "indexing status (⚠️ partial index, ℹ️ complete, or ℹ️ extent unknown) — check it before treating " +
+      "the text as complete.\n" +
+      "With 'query' or 'outline' the original file is downloaded and analysed (layout: columns, reading " +
+      "order, footnotes, headings, tables, figures); if that isn't possible Zotero's index is used and " +
+      "'notes' says why. Returns JSON. 'query' is an EXACT, case-insensitive word/phrase search (also " +
+      "matches words split by a line-break hyphen): 0 hits means the phrase does not occur in the text — " +
+      "it doesn't find synonyms. Each hit is a whole paragraph with at least one paragraph before and " +
+      "after ('context', more on request), or with scope 'section' the whole chapter it belongs to. " +
+      "'totalHits' and 'hitPositions' always cover all hits. 'outline' gives the headings with the first " +
+      "sentence after each, plus all detected tables/figures — use it to decide where to read.\n" +
+      "Every block/element has a 'status': 'original' (content and structure as in the source), " +
+      "'inferred' (content from the source, structure derived from the layout — e.g. a paragraph joined " +
+      "across a column or page break, a heading found by its font, a table grid from aligned text, a " +
+      "figure area from drawn lines; check with get_document_element's image), 'unidentified' (no " +
+      "interpretation possible, image only). 'position' is the physical page in the PDF counted from 0 " +
+      "(none for web snapshots). Text is normalized: accents that older PDFs store next to the letter " +
+      "are put back on it (J ́erˆome -> Jérôme), ligatures are split (ﬁ -> fi). Document-level messages " +
+      "(partial index, missing file, …) are always in 'notes'.",
     inputSchema: {
-      item_key: z.string().trim().min(1).describe("The Zotero attachment item key (non-empty)"),
+      item_key: z
+        .string()
+        .trim()
+        .min(1)
+        .describe(
+          "Attachment key — or a parent item's key: then its PDF/web-page attachment is used; for a book section " +
+            "without its own file, the book's file is used, narrowed to the chapter (page range, else its title)."
+        ),
+      query: z
+        .union([z.string().trim().min(1), z.array(z.string().trim().min(1)).min(1)])
+        .optional()
+        .describe("Exact word or phrase, or a list of them (any of them matches)."),
+      context: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .describe("Paragraphs before and after each hit; at least 1 (default 1)."),
+      scope: z
+        .enum(["paragraph", "section"])
+        .optional()
+        .describe("'paragraph' (default): hit + context. 'section': the whole chapter of each hit."),
+      max_hits: z.number().int().positive().optional().describe("Hits to return in full (default 10); totalHits counts all."),
+      outline: z.boolean().optional().describe("Return the document outline (headings, first sentences, tables/figures)."),
+      source: z
+        .enum(["auto", "file", "index"])
+        .optional()
+        .describe("'auto' (default): original file if possible, else Zotero's index. 'file' or 'index' to force one."),
       ...libraryParams,
     },
   },
-  async ({ item_key, library_type, library_id }) => {
-    const result = await resolveFullText(item_key, library_type, library_id);
-    return { content: [{ type: "text", text: formatFullTextResult(result, item_key) }] };
+  async ({ item_key, query, context, scope, max_hits, outline, source, library_type, library_id }) => {
+    const target = await resolveReadable(item_key, library_type, library_id);
+    if (query === undefined && !outline && !target.chapter && target.attachmentKey === item_key.trim()) {
+      const result = await resolveFullText(item_key, library_type, library_id);
+      return { content: [{ type: "text", text: formatFullTextResult(result, item_key) }] };
+    }
+    const key = target.attachmentKey;
+    const loaded = await loadDocument(key, pinnedLibrary(target.library).library_type, pinnedLibrary(target.library).library_id, { source: source || "auto" });
+    const notes = [...target.notes, ...loaded.notes];
+    let doc = loaded.doc;
+    if (target.chapter) doc = narrowToChapter(doc, target.chapter, notes);
+    if (query === undefined && !outline) {
+      // plain text of the resolved item (e.g. a chapter read from its book)
+      const text = doc.blocks.map((b) => b.text).join("\n\n");
+      return { content: [{ type: "text", text: `${notes.join("\n")}\n\n${text}` }] };
+    }
+    const out = documentHead(key, loaded.library, doc);
+    if (target.resolvedFrom) out.resolvedFrom = target.resolvedFrom;
+    if (doc.part) out.part = doc.part;
+    if (outline) out.outline = outlineDocument(doc);
+    if (query !== undefined) {
+      const terms = Array.isArray(query) ? query : [query];
+      const r = searchDocument(doc, terms, { context: context ?? 1, scope: scope || "paragraph", maxHits: max_hits ?? 10 });
+      if (r.notes) notes.push(...r.notes);
+      delete r.notes;
+      Object.assign(out, { query: terms }, r);
+    }
+    if (notes.length) out.notes = notes;
+    return jsonResult(out);
+  }
+);
+
+defineTool(
+  "get_document_element",
+  {
+    title: "Show a table/figure of a document, or a whole page, as evidence",
+    description:
+      "Evidence for item_fulltext results. With element_id (from item_fulltext's outline): the element " +
+      "as JSON (kind, status, caption if one is next to it, table rows, text inside a figure) plus an " +
+      "image of exactly that area rendered from the original PDF. With position: an image of that whole " +
+      "page (physical page counted from 0) — to check reading order, columns or a table. Images cost " +
+      "tokens (about width×height/750), so ask only for what you need to check. Web snapshots have no " +
+      "pages and no rendering; their tables/images are already exact ('original').",
+    inputSchema: {
+      attachment_key: z.string().trim().min(1).describe("The Zotero attachment item key"),
+      element_id: z.string().trim().min(1).optional().describe("e.g. 'e3' from item_fulltext's outline"),
+      position: z.number().int().nonnegative().optional().describe("Physical page, counted from 0 — render the whole page"),
+      ...libraryParams,
+    },
+  },
+  async ({ attachment_key, element_id, position, library_type, library_id }) => {
+    if ((element_id === undefined) === (position === undefined)) {
+      throw new Error("Pass exactly one of 'element_id' or 'position'.");
+    }
+    const target = await resolveReadable(attachment_key, library_type, library_id);
+    const key = target.attachmentKey;
+    const pinned = pinnedLibrary(target.library);
+    const loaded = await loadDocument(key, pinned.library_type, pinned.library_id, { source: "file" });
+    const { doc, handle, library } = loaded;
+    const notes = [...target.notes, ...loaded.notes];
+    const out = documentHead(key, library, doc);
+    const content = [];
+    if (element_id !== undefined) {
+      const el = doc.elements.find((e) => e.id === element_id);
+      if (!el) throw new Error(`No element '${element_id}' in this document — item_fulltext with outline: true lists them.`);
+      out.element = el;
+      if (handle && el.box && el.position !== undefined) {
+        const img = await renderRegion(handle, el.position, el.box);
+        out.evidence = { kind: "rendered area of the original page", width: img.width, height: img.height, position: el.position };
+        content.push(imageBlock(img.png));
+      } else {
+        notes.push("ℹ️ No image: this element comes from a web snapshot (already exact) or has no area.");
+      }
+    } else {
+      if (!handle) throw new Error("Pages can only be rendered for PDFs.");
+      if (position >= doc.pages) throw new Error(`The PDF has ${doc.pages} pages (positions 0–${doc.pages - 1}).`);
+      const img = await renderRegion(handle, position, null);
+      out.evidence = { kind: "rendered page", width: img.width, height: img.height, position };
+      content.push(imageBlock(img.png));
+    }
+    if (notes.length) out.notes = notes;
+    return { content: [{ type: "text", text: JSON.stringify(out) }, ...content] };
   }
 );
 
@@ -2397,6 +2766,11 @@ export {
   itemAllJson,
   itemFieldsJson,
   normalizeFieldList,
+  fetchAttachmentFile,
+  loadDocument,
+  resolveReadable,
+  findBookOf,
+  isbnSet,
   missingFieldNotes,
   lookupProperty,
   annotationJson,

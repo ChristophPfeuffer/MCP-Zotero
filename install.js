@@ -31,7 +31,7 @@ import lib from "./installer/install-lib.cjs";
 const { out } = lib;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER_NAME = "zotero";
-const APP_FILES = ["index.js", "package.json", "package-lock.json"];
+const APP_FILES = ["index.js", "document.js", "pdf-engine.js", "package.json", "package-lock.json"];
 const MARKER_FILE = "install.json";
 const MARKER_ID = "zotero-mcp-installer";
 
@@ -86,6 +86,15 @@ export function buildEntry({ existingEntry, command, targetDir, useLocal, apiKey
 
 // Dependencies in the install folder need (re)installing when they're missing
 // or package.json / package-lock.json changed.
+// Declared dependencies missing from package-lock.json (lock not updated
+// after package.json changed) — then `npm install` has to refresh the lock
+// before `npm ci` can work.
+export function lockOutOfSync(pkg, lock) {
+  const want = pkg.dependencies || {};
+  const have = (lock && lock.packages && lock.packages[""] && lock.packages[""].dependencies) || {};
+  return Object.keys(want).filter((k) => have[k] !== want[k]);
+}
+
 export function needsTargetInstall(changedFiles, targetDir, exists = existsSync) {
   return (
     changedFiles.includes("package.json") ||
@@ -100,20 +109,31 @@ export function needsTargetInstall(changedFiles, targetDir, exists = existsSync)
 
 function runChecks() {
   out.section("1/3 — Checking this repository");
-  const [major] = process.versions.node.split(".").map(Number);
-  if (major < 18) out.fail(`Need Node 18+ (native fetch). You have ${process.version}.`);
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  // pdfjs-dist (PDF analysis for item_fulltext) declares node >=22.13
+  if (major < 22 || (major === 22 && minor < 13)) out.fail(`Need Node.js 22.13+ (PDF support). You have ${process.version}.`);
   out.ok(`Node.js ${process.version}`);
-  // index.js only needs Node 18, but a dependency of the MCP SDK
-  // (@hono/node-server) declares node >=20 -> warn only.
-  if (major < 20) out.warn("Node 20+ is recommended: a dependency of the MCP SDK declares node >=20.");
 
-  if (!existsSync(join(HERE, "node_modules", "@modelcontextprotocol", "sdk")) || process.env.FORCE_DEPS === "1") {
+  // package.json got new dependencies but the lock wasn't updated yet:
+  // `npm install` refreshes package-lock.json (commit it afterwards).
+  const pkg = JSON.parse(readFileSync(join(HERE, "package.json"), "utf8"));
+  let lock = null;
+  try {
+    lock = JSON.parse(readFileSync(join(HERE, "package-lock.json"), "utf8"));
+  } catch {
+    // no lock yet
+  }
+  const stale = lockOutOfSync(pkg, lock);
+  if (stale.length) {
+    out.debug(`package-lock.json doesn't list ${stale.join(", ")} yet — updating it (npm install) …`);
+    if (lib.runNpm(["install", "--no-fund", "--no-audit"], HERE) !== 0) out.fail("npm install failed — see output above.");
+    out.warn("package-lock.json was updated — commit it together with package.json.");
+  } else if (!existsSync(join(HERE, "node_modules", "pdfjs-dist")) || !existsSync(join(HERE, "node_modules", "@modelcontextprotocol", "sdk")) || process.env.FORCE_DEPS === "1") {
     out.debug("Installing dependencies (npm ci, exact versions from package-lock.json) …");
     if (lib.runNpm(["ci", "--no-fund", "--no-audit"], HERE) !== 0) out.fail("npm ci failed — see output above.");
   }
   out.debug("Running tests …");
-  if (lib.runNpm(["test"], HERE) !== 0) out.fail("Tests failed — fix first, then re-run. Nothing was installed.");
-  out.ok("All tests passed.");
+  if (!lib.runTests(["test"], HERE)) out.fail("Fix the failing tests first, then re-run. Nothing was installed.");
 }
 
 async function chooseLocations(prompter, config, existingEntry, changeLocations) {

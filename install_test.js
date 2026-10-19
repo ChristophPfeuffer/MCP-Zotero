@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { rememberedLocations, oldLocation, existingSettings, buildEntry, needsTargetInstall } from "./install.js";
+import { rememberedLocations, oldLocation, existingSettings, buildEntry, needsTargetInstall, lockOutOfSync } from "./install.js";
 
 test("rememberedLocations: found via the entry's index.js folder + our install.json marker", () => {
   const dir = mkdtempSync(join(tmpdir(), "zot-inst-"));
@@ -50,4 +50,11 @@ test("needsTargetInstall: only when package files changed or dependencies are mi
   assert.equal(needsTargetInstall(["index.js"], "/t", has), false);
   assert.equal(needsTargetInstall(["package-lock.json"], "/t", has), true);
   assert.equal(needsTargetInstall([], "/t", none), true);
+});
+
+test("lockOutOfSync: dependencies in package.json that the lock doesn't list (yet) with the same range", () => {
+  const pkg = { dependencies: { a: "^1.0.0", b: "2.0.0" } };
+  assert.deepEqual(lockOutOfSync(pkg, { packages: { "": { dependencies: { a: "^1.0.0", b: "2.0.0" } } } }), []);
+  assert.deepEqual(lockOutOfSync(pkg, { packages: { "": { dependencies: { a: "^1.0.0" } } } }), ["b"]);
+  assert.deepEqual(lockOutOfSync(pkg, null), ["a", "b"]);
 });
