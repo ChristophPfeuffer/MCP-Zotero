@@ -5,7 +5,8 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "test:launcher": "bash installer/test-launcher-mac.sh"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

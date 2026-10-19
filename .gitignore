@@ -1,3 +1,6 @@
 node_modules/
 cache/
 tools/pdf-probe/output/
+
+# macOS Finder metadata
+.DS_Store
