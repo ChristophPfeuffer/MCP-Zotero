@@ -379,10 +379,28 @@ function isFramedText(lines, box, bodySize) {
 // Drawings are classified by what's inside: a framed text box (text stays in
 // the flow, no element), a ruled table (rows from the text inside), or a
 // figure (text inside belongs to it).
+// Share of the page a box covers (0..1), clipped to the page.
+function pageCoverage(box, pageW, pageH) {
+  const w = Math.max(0, Math.min(box[2], pageW) - Math.max(box[0], 0));
+  const h = Math.max(0, Math.min(box[3], pageH) - Math.max(box[1], 0));
+  return pageW > 0 && pageH > 0 ? (w * h) / (pageW * pageH) : 0;
+}
+const PAGE_SIZED = 0.85;
+
 function attachElements(page, graphics) {
   const elements = [];
   for (const g of graphics) {
     const textLines = [...page.lines, ...page.footnotes].filter((l) => !l.furniture && !l.inElement && inside(g.box, l));
+    // A page-sized drawing is a page frame or background, never a figure: the
+    // text on it stays in the flow. A page-sized image behind text is a scan
+    // with a text layer: the image is kept as an element, the text stays too.
+    if (pageCoverage(g.box, page.pageW, page.pageH) >= PAGE_SIZED) {
+      if (g.kind === "drawing") continue;
+      if (textLines.length) {
+        elements.push({ kind: "image", position: page.position, box: g.box, status: "original", how: "page-sized image behind the text layer" });
+        continue;
+      }
+    }
     if (g.kind === "drawing" && isFramedText(textLines, g.box, page.bodySize)) continue;
     const el = { kind: g.kind, position: page.position, box: g.box };
     if (g.kind === "image") {
@@ -666,10 +684,42 @@ function buildPdfDocument(rawPages, { tagged = false, pageLabels = null } = {}) 
   });
   const blocks = assignHeadingLevels(blocksFromPages(pages));
   const doc = finalize({ source: "file-pdf", readingOrder: "layout", tagged, pages: pages.length, blocks, elements, twoColumnPages: pages.filter((p) => p.twoColumns).map((p) => p.position) });
+  doc.textRuns = rawPages.reduce((n, p) => n + (p.runs || []).filter((r) => typeof r.str === "string" && r.str.trim()).length, 0);
+  doc.diagnostics = layoutDiagnostics(pages, elements, doc);
   const chosen = choosePageLabels(pageLabels, printedPageLabels(pages), pages.length);
   doc.pageLabels = chosen ? chosen.labels : null;
   doc.pageLabelSource = chosen ? chosen.via : null;
   return doc;
+}
+
+// Self-check of the layout analysis: the steps must agree with each other.
+// Text the PDF has must end up somewhere; if most of a page's text lines were
+// taken into a figure or table, or the whole file yields no paragraph although
+// it has text, that contradiction is reported (with the element responsible)
+// so the result can be checked against the page image or Zotero's index.
+function layoutDiagnostics(pages, elements, doc) {
+  const out = [];
+  for (const page of pages) {
+    const lines = [...page.lines, ...page.footnotes].filter((l) => !l.furniture);
+    const taken = lines.filter((l) => l.inElement).length;
+    if (lines.length < 5) continue;
+    // Only elements that look like misread running text: a "table" whose
+    // cells hold prose, or a figure whose text lines are mostly prose lines.
+    const proseish = (texts) => texts.length >= 3 && texts.reduce((n, s) => n + s.length, 0) / texts.length > 45;
+    const suspect = elements.filter((e) => e.position === page.position && (
+      (e.kind === "table" && proseish((e.rows || []).flat().filter(Boolean))) ||
+      (e.kind === "figure" && proseish(e.textInside || []))));
+    const proseTable = suspect.some((e) => e.kind === "table" && (e.rows || []).length >= 5);
+    const nearlyAll = taken >= lines.length * 0.9;
+    if (nearlyAll || (suspect.length && (taken >= lines.length * 0.6 || proseTable))) {
+      const els = (suspect.length ? suspect : elements.filter((e) => e.position === page.position && e.kind !== "page-without-text")).map((e) => `${e.id} (${e.kind}, ${Math.round(pageCoverage(e.box, page.pageW, page.pageH) * 100)}% of the page)`);
+      out.push(`⚠️ Layout check, ${page.position + 1}. page of the file: ${taken} of ${lines.length} text lines were assigned to ${els.join(", ")}, which hold running text — they may be misread text, not a table/figure; check with get_document_element or use source 'index'.`);
+    }
+  }
+  if (doc.blocks.length === 0 && doc.textRuns > 0) {
+    out.push(`⚠️ Layout check: the PDF has a text layer (${doc.textRuns} text pieces), but the layout analysis produced no paragraph — contradiction, the analysis is not reliable for this file.`);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------

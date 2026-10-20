@@ -118,7 +118,14 @@ downloads the original file and analyses it, answering in JSON:
   flow, paragraphs, headings (by font size/weight/numbering), tables (rows of
   aligned cells — no caption needed), images (embedded image objects) and
   drawings (areas of drawn lines). Text inside a figure belongs to the figure,
-  not to the paragraphs.
+  not to the paragraphs. A drawing that covers (nearly) the whole page is a page
+  frame or background, never a figure; a page-sized image behind text is kept
+  as an image while its text layer stays in the flow.
+- **Self-check:** the analysis compares its own steps. If most of a page's text
+  lines end up in a figure/table that holds running text, or the file has text
+  but yields no paragraph, `notes` names the page and the element responsible
+  (at most three pages in full, the rest as a page list). With no paragraph from
+  the file, Zotero's index is compared: if it has text, it is used instead.
 - **Web snapshots (parse5):** headings, paragraphs, tables, images straight from
   the HTML (also from Zotero's ZIP snapshots). No page numbers.
 - **Fallback:** no stored file, a link-only attachment, or a file that can't be

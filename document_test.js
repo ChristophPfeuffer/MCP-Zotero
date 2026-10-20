@@ -438,3 +438,33 @@ test("a paragraph over a page break has one part per page; hitPages names only t
   assert.deepEqual(D.search(doc, ["page and continues"]).hitPages, ["pp. 40–41"], "words across the break -> the range");
   assert.deepEqual(D.blockJson(doc.blocks[0]).parts, [{ text: "starts on one page and", position: 0 }, { text: "continues on the next one.", position: 1 }]);
 });
+
+test("a page-sized drawing (page frame/background) never swallows the text flow", () => {
+  const page = twoColumnPage(1);
+  page.graphics = [{ kind: "drawing", box: [18, 20, 582, 785] }];
+  const doc = D.buildPdfDocument([page]);
+  assert.ok(doc.blocks.length > 5, "text stays in the flow");
+  assert.ok(!doc.elements.some((e) => e.kind === "figure"), "no figure from a frame");
+  assert.deepEqual(doc.diagnostics, []);
+  const bleed = twoColumnPage(1);
+  bleed.graphics = [{ kind: "drawing", box: [-16, -8, 608, 851] }];
+  assert.ok(D.buildPdfDocument([bleed]).blocks.length > 5, "a background bleeding over the page edge counts as page-sized too");
+});
+
+test("a page-sized image behind a text layer is kept as image, the text stays in the flow", () => {
+  const page = twoColumnPage(1);
+  page.graphics = [{ kind: "image", box: [0, 0, 600, 800] }];
+  const doc = D.buildPdfDocument([page]);
+  assert.ok(doc.blocks.length > 5);
+  assert.ok(doc.elements.some((e) => e.kind === "image" && /behind the text layer/.test(e.how)));
+});
+
+test("layout self-check: most of a page's text taken by one element is reported, and no paragraph despite text is a contradiction", () => {
+  const page = twoColumnPage(1);
+  page.graphics = [{ kind: "drawing", box: [40, 20, 560, 790] }]; // 84% of the page: not page-sized, swallows everything
+  const doc = D.buildPdfDocument([page]);
+  assert.ok(doc.diagnostics.some((d) => /(\d+) of \1 text lines were assigned to e\d+ \((figure|table), 8\d% of the page\)/.test(d)), doc.diagnostics.join("\n"));
+  assert.equal(doc.blocks.length, 0);
+  assert.ok(doc.diagnostics.some((d) => /contradiction/i.test(d)));
+  assert.ok(doc.textRuns > 0);
+});

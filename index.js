@@ -1166,7 +1166,7 @@ async function loadDocument(attachmentKey, library_type, library_id, { source = 
       const d = file.item.data || {};
       const cacheKey = `${file.library.type}/${file.library.id}/${key}/${d.md5 || ""}`;
       const cached = parsedCache.get(cacheKey);
-      if (cached) return { ...cached, notes };
+      if (cached) return { ...cached, notes: [...notes, ...(cached.parseNotes || [])] };
       try {
         let doc;
         let handle = null;
@@ -1175,18 +1175,36 @@ async function loadDocument(attachmentKey, library_type, library_id, { source = 
           const r = await readPdf(file.bytes);
           doc = buildPdfDocument(r.pages, { tagged: r.tagged, pageLabels: r.pageLabels });
           handle = r.handle;
-          if (doc.blocks.length === 0) notes.push("⚠️ The PDF has no text layer (scanned?) — only images can be shown; Zotero's index has no text either unless OCR was run.");
+          const diag = doc.diagnostics || [];
+          notes.push(...diag.slice(0, 3));
+          if (diag.length > 3) notes.push(`⚠️ Layout check: ${diag.length - 3} more pages with the same warning (${diag.slice(3).map((d) => (d.match(/(\d+)\. page of the file/) || [])[1]).filter(Boolean).join(", ")}. page of the file).`);
+          if (doc.blocks.length === 0) {
+            // No paragraph from the file: compare with Zotero's index before
+            // telling the user anything about a missing text layer.
+            const idx = await resolveFullText(key, library_type, library_id).catch(() => null);
+            const indexHasText = Boolean(idx && idx.status === "content" && String(idx.content || "").trim());
+            if (doc.textRuns > 0) notes.push(`⚠️ Contradiction: the PDF has a text layer but no paragraph came out of the layout analysis${indexHasText ? "; Zotero's index has the text" : ""}.`);
+            else if (indexHasText) notes.push("⚠️ Contradiction: the PDF itself has no text layer, but Zotero's index has text for it (OCR or another extractor).");
+            else notes.push("⚠️ The PDF has no text layer (scanned?) and Zotero's index has no text either — only images can be shown.");
+            if (indexHasText && source !== "file") {
+              await closePdf(handle).catch(() => {});
+              notes.push("ℹ️ Using Zotero's text index instead (no page numbers).");
+              throw Object.assign(new Error("fallback to index"), { fallback: true });
+            }
+          }
         } else if (/html/i.test(d.contentType || "")) {
           doc = buildHtmlDocument(await parseHtml(snapshotHtml(file.bytes, d.filename)));
         } else {
           throw new Error(`no reader for content type '${d.contentType}'`);
         }
-        const entry = { doc, handle, library: file.library };
+        // Messages about the analysis itself belong to the parsed document:
+        // a later call served from the cache must report them again.
+        const entry = { doc, handle, library: file.library, parseNotes: notes.slice(file.notes.length) };
         rememberParsed(cacheKey, entry);
         return { ...entry, notes };
       } catch (e) {
         if (source === "file") throw e;
-        notes.push(`ℹ️ Couldn't analyse the original file (${firstLine(e)}) — using Zotero's text index.`);
+        if (!e.fallback) notes.push(`ℹ️ Couldn't analyse the original file (${firstLine(e)}) — using Zotero's text index.`);
       }
     }
   }
@@ -2395,7 +2413,9 @@ defineTool(
       "file, where no printed number exists, e.g. a cover) — and 'link', a zotero:// link that opens that " +
       "page; copy both unchanged into a citation. Web snapshots have neither. Text is normalized: accents that older PDFs store next to the letter " +
       "are put back on it (J ́erˆome -> Jérôme), ligatures are split (ﬁ -> fi). Document-level messages " +
-      "(partial index, missing file, …) are always in 'notes'.",
+      "(partial index, missing file, …) are always in 'notes'. The layout analysis checks itself: a contradiction " +
+      "(text in the PDF but no paragraph, running text read as a table or figure) is reported in 'notes' with the " +
+      "element responsible; if the file yields no paragraph although Zotero's index has text, the index is used.",
     inputSchema: {
       item_key: z
         .string()
