@@ -1,0 +1,200 @@
+--- a/document.js	2026-10-20 06:25:55.735825764 +0000
++++ b/document.js	2026-10-20 06:25:55.751825765 +0000
+@@ -126,12 +126,53 @@
+   }
+   const leftN = rs.filter((r) => r.x + r.w <= gutter).length;
+   const rightN = rs.filter((r) => r.x >= gutter).length;
+-  const twoColumns = best <= rs.length * 0.05 && leftN > rs.length * 0.2 && rightN > rs.length * 0.2;
++  const sides = leftN > rs.length * 0.2 && rightN > rs.length * 0.2;
++  // Second chance: a full-width block (title, authors, affiliations) above or
++  // below the columns crosses the gutter, and on a page with few runs that
++  // block alone can exceed 5 %. The columns are then the tallest stretch of
++  // the page in which no run crosses the gutter, with at least ten rows of
++  // text on each side of it.
++  const crossingRuns = rs.filter((r) => r.x < gutter - 1 && r.x + r.w > gutter + 1);
++  const cuts = [pageH, ...crossingRuns.map((r) => r.y), 0].sort((a, b) => b - a);
++  let strip = { top: pageH, bottom: 0, h: -1 };
++  for (let i = 0; i + 1 < cuts.length; i++) if (cuts[i] - cuts[i + 1] > strip.h) strip = { top: cuts[i], bottom: cuts[i + 1], h: cuts[i] - cuts[i + 1] };
++  // rows of running text: on one side of the gutter, filling most of that
++  // column's width (figure labels and table cells do not)
++  const textRows = (side) => {
++    const own = rs.filter((r) => (side === 1 ? r.x + r.w <= gutter : r.x >= gutter) && r.y < strip.top && r.y > strip.bottom);
++    if (!own.length) return 0;
++    const lo = Math.min(...own.map((r) => r.x));
++    const hi = Math.max(...own.map((r) => r.x + r.w));
++    const rows = new Map();
++    for (const r of own) {
++      const k = Math.round(r.y);
++      const w = rows.get(k) || { x0: Infinity, x1: -Infinity };
++      rows.set(k, { x0: Math.min(w.x0, r.x), x1: Math.max(w.x1, r.x + r.w) });
++    }
++    return [...rows.values()].filter((w) => w.x1 - w.x0 >= (hi - lo) * 0.7).length;
++  };
++  const leftRows = textRows(1);
++  const rightRows = textRows(2);
++  const tallStrip = strip.h >= pageH * 0.4 && leftRows >= 10 && rightRows >= 10;
++  const twoColumns = sides && (best <= rs.length * 0.05 || tallStrip);
+ 
+   for (const r of rs) {
+     r.column = !twoColumns ? 1 : r.x < gutter && r.x + r.w > gutter ? 0 : r.x + r.w <= gutter ? 1 : 2;
+   }
+-  if (twoColumns) markFullWidthRows(rs, pageW);
++  if (twoColumns) {
++    // a row with a run across the gutter is one full-width line: its other
++    // runs (e.g. the start of a centred author list) belong to it, not to a column
++    const sameRow = (a, b) => Math.abs(a.y - b.y) <= Math.max(1.5, a.size * 0.3);
++    // a row whose left and right parts meet at the gutter with no more than a
++    // word space between them is one line too (a centred author list)
++    for (const l of rs.filter((r) => r.column === 1)) {
++      const meets = rs.find((r) => r.column === 2 && sameRow(l, r) && r.x - (l.x + l.w) < l.size * 0.8);
++      if (meets) l.column = meets.column = 0;
++    }
++    const spanRows = rs.filter((r) => r.column === 0);
++    for (const r of rs) if (r.column !== 0 && spanRows.some((c) => sameRow(r, c))) r.column = 0;
++    markFullWidthRows(rs, pageW);
++  }
+ 
+   // lines: same column, baseline within 30% of the font size
+   const lines = [];
+@@ -236,18 +277,38 @@
+ // numbers) — "furniture", not content.
+ function markFurniture(pages) {
+   const key = (l) => l.text.replace(/\d+/g, "#").toLowerCase();
++  // the first and the last line of a page: wide page margins (e.g. a thesis
++  // layout) put running heads and page numbers inside the 8 % edge bands' reach
++  const extremes = (p) => {
++    const all = [...p.lines, ...p.footnotes];
++    if (!all.length) return new Set();
++    const top = Math.max(...all.map((l) => l.y));
++    const bottom = Math.min(...all.map((l) => l.y));
++    // set apart from the text block by more than a line's height
++    const apart = (l) => all.every((o) => o === l || o.y === l.y || Math.abs(o.y - l.y) > (l.size || 10) * 2);
++    return new Set(all.filter((l) => (l.y === top || l.y === bottom) && all.length > 1 && apart(l)));
++  };
+   const counts = new Map();
++  const extremeCounts = new Map();
+   for (const p of pages) {
+     const seen = new Set();
+     for (const l of [...p.lines, ...p.footnotes]) {
+       if (l.y > p.pageH * 0.92 || l.y < p.pageH * 0.08) seen.add(key(l));
+     }
+     for (const k of seen) counts.set(k, (counts.get(k) || 0) + 1);
++    // identical text, digits included: a chapter's running head repeats verbatim
++    for (const k of new Set([...extremes(p)].map((l) => l.text))) extremeCounts.set(k, (extremeCounts.get(k) || 0) + 1);
+   }
+   // Running heads alternate between left and right pages, so one of them is
+   // on (just under) half of the pages — 40% is enough at the page edge.
+   const min = Math.max(2, Math.ceil(pages.length * 0.4));
+   for (const p of pages) {
++    const ext = extremes(p);
++    for (const l of ext) {
++      // a page's first/last line that repeats on three or more pages (a
++      // chapter's running head), or that is a lone page number
++      if ((pages.length >= 3 && extremeCounts.get(l.text) >= 3 && l.text.length <= 80 && !(p.bodySize && l.size > p.bodySize * 1.1)) || pageNumberKind(l.text) !== null) l.furniture = true;
++    }
+     for (const l of [...p.lines, ...p.footnotes]) {
+       const edge = l.y > p.pageH * 0.92 || l.y < p.pageH * 0.08;
+       // a lone page number may sit a little further in (chapter openings)
+@@ -375,6 +436,25 @@
+   return bodyish && filling && letters >= 30;
+ }
+ 
++// A drawing's area can reach past its caption (e.g. a white background
++// rectangle). Text beyond the caption block is running text, not part of the
++// figure: lines below a caption that sits low in the area, or above one that
++// sits high in it, are left in the flow. The caption block is the caption line
++// and the lines that follow it at line spacing.
++function beforeCaptionEnd(lines) {
++  const ls = [...lines].sort((a, b) => b.y - a.y);
++  const i = ls.findIndex((l) => CAPTION.test(l.text));
++  if (i < 0) return lines;
++  let j = i;
++  while (j + 1 < ls.length && ls[j].bottom - ls[j + 1].top < ls[j].size * 0.9) j++;
++  const above = i;
++  const below = ls.length - 1 - j;
++  // caption low in the area (more lines above it): drop what follows it
++  if (above >= below) return ls.slice(0, j + 1);
++  // caption high in the area (e.g. a table caption above): drop what precedes it
++  return ls.slice(i);
++}
++
+ // images/drawings: [{kind: "image"|"drawing", box}] from the PDF reader.
+ // Drawings are classified by what's inside: a framed text box (text stays in
+ // the flow, no element), a ruled table (rows from the text inside), or a
+@@ -382,7 +462,8 @@
+ function attachElements(page, graphics) {
+   const elements = [];
+   for (const g of graphics) {
+-    const textLines = [...page.lines, ...page.footnotes].filter((l) => !l.furniture && !l.inElement && inside(g.box, l));
++    let textLines = [...page.lines, ...page.footnotes].filter((l) => !l.furniture && !l.inElement && inside(g.box, l));
++    textLines = beforeCaptionEnd(textLines);
+     if (g.kind === "drawing" && isFramedText(textLines, g.box, page.bodySize)) continue;
+     const el = { kind: g.kind, position: page.position, box: g.box };
+     if (g.kind === "image") {
+--- a/document_test.js	2026-10-20 06:25:55.751825765 +0000
++++ b/document_test.js	2026-10-20 06:25:55.752825765 +0000
+@@ -438,3 +438,64 @@
+   assert.deepEqual(D.search(doc, ["page and continues"]).hitPages, ["pp. 40–41"], "words across the break -> the range");
+   assert.deepEqual(D.blockJson(doc.blocks[0]).parts, [{ text: "starts on one page and", position: 0 }, { text: "continues on the next one.", position: 1 }]);
+ });
++
++// Title, author and affiliation block across the full width above two columns
++// whose lines share baselines (as on the first page of an IEEE article): the
++// crossing runs exceed 5 % of a short page, yet the page has two columns.
++function titleBlockPage() {
++  const runs = [];
++  for (let i = 0; i < 8; i++) runs.push(run(`Full-width title or affiliation line number ${i} here`, 120, 760 - i * 14, 360, 10));
++  runs.push(run("Daniel Lehner, Jerome Pfeiffer,", 150, 640, 160), run("Andreas Wortmann, Manuel Wimmer", 312, 640, 160)); // a centred line split into two runs at the gutter
++  for (let i = 0; i < 14; i++) {
++    runs.push(run(`left column text line ${i} of the body`, 60, 600 - i * 12, 220));
++    runs.push(run(`right column text line ${i} of the body`, 320, 600 - i * 12, 220));
++  }
++  return { position: 0, pageW: 600, pageH: 800, runs, graphics: [] };
++}
++
++test("layoutPage: a full-width title block above the columns does not hide them; no line mixes both columns", () => {
++  const p = D.layoutPage(titleBlockPage().runs, 600, 800);
++  assert.equal(p.twoColumns, true);
++  const texts = p.lines.map((l) => l.text);
++  assert.ok(!texts.some((t) => t.includes("left column") && t.includes("right column")));
++  assert.ok(texts.includes("Daniel Lehner, Jerome Pfeiffer, Andreas Wortmann, Manuel Wimmer"), "the split author line is one full-width line");
++  const iLast = texts.findIndex((t) => t === "left column text line 13 of the body");
++  assert.equal(texts[iLast + 1], "right column text line 0 of the body", "left column first, then the right one");
++});
++
++test("layoutPage: runs on the baseline of a full-width line are kept (joined to it), not dropped", () => {
++  const p = D.layoutPage(titleBlockPage().runs, 600, 800);
++  const out = [...p.lines, ...p.footnotes].map((l) => l.text).join(" ");
++  for (const r of titleBlockPage().runs) assert.ok(out.includes(r.str), `missing: ${r.str}`);
++});
++
++test("attachElements: running text below a figure's caption stays in the flow even inside the drawing's area", () => {
++  const runs = [
++    run("Physical Object", 120, 700, 80, 9),
++    run("Digital Shadow", 120, 640, 80, 9),
++    run("Figure 1.1.: Definitions of digital model, digital shadow, and digital twin according to Kritzinger", 60, 560, 480, 10),
++    run("et al. [2]", 100, 548, 40, 10),
++    run("and the virtual object. The physical object is thereby referred to as physical twin (PT) in", 60, 512, 480, 10),
++    run("this thesis. Kritzinger sees this concept as an extension of digital models.", 60, 498, 480, 10),
++  ];
++  // a white background rectangle that reaches below the caption
++  const doc = D.buildPdfDocument([{ position: 0, pageW: 600, pageH: 800, runs, graphics: [{ kind: "drawing", box: [60, 505, 540, 720] }] }]);
++  const para = doc.blocks.find((b) => b.text.startsWith("and the virtual object"));
++  assert.ok(para && para.text.includes("this thesis."), "the body line is a paragraph, not figure text");
++  assert.ok(!doc.elements[0].textInside.some((t) => t.startsWith("and the virtual")));
++});
++
++test("markFurniture: a chapter's running head inside wide margins is furniture; the larger chapter heading is not", () => {
++  const line = (text, y, size = 10) => ({ text, y, size, x0: 100, x1: 400 });
++  const pages = Array.from({ length: 6 }, (_, i) => {
++    const lines = i === 0
++      ? [line("1. Introduction", 600, 20), line(`Body text on page ${i}`, 500), line("more body", 486)]
++      : [line("1. Introduction", 735, 10), line(`Body text on page ${i}`, 650), line("more body", 636), line(String(i + 1), 100, 10)];
++    return { position: i, pageH: 842, bodySize: 10, lines, footnotes: [] };
++  });
++  D.markFurniture(pages);
++  assert.ok(!pages[0].lines[0].furniture, "chapter heading stays");
++  assert.ok(pages[2].lines[0].furniture, "running head at y=735 of 842 is furniture");
++  assert.ok(pages[2].lines[3].furniture, "page number at y=100 of 842 is furniture");
++  assert.ok(!pages[2].lines[1].furniture);
++});
