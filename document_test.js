@@ -468,3 +468,24 @@ test("layout self-check: most of a page's text taken by one element is reported,
   assert.ok(doc.diagnostics.some((d) => /contradiction/i.test(d)));
   assert.ok(doc.textRuns > 0);
 });
+
+test("a column piece on the baseline of a spanning line joins that line instead of being dropped (running head '240 • Author')", () => {
+  const page = twoColumnPage(1);
+  page.runs.push(run("240", 46, 790, 17, 9), run("•", 85, 790, 4, 9), run("R. Conradi and B. Westfechtel", 113, 790, 330, 9));
+  const p = D.layoutPage(page.runs, 600, 800, { position: 1 });
+  const head = [...p.lines, ...p.footnotes].find((l) => /Westfechtel/.test(l.text));
+  assert.equal(head.text, "240 • R. Conradi and B. Westfechtel");
+});
+
+test("layout self-check: a table of contents (dot leaders) is not reported as misread running text", () => {
+  const runs = [];
+  for (let i = 0; i < 30; i++) runs.push(run(`6.3.${i} Description of some metamodel class with a long title`, 60, 760 - i * 20, 300), run(".......................", 370, 760 - i * 20, 150), run(String(20 + i), 530, 760 - i * 20, 12));
+  const doc = D.buildPdfDocument([{ position: 2, pageW: 600, pageH: 800, runs, graphics: [] }]);
+  assert.ok(!doc.diagnostics.some((d) => /running text/.test(d)), doc.diagnostics.join("\n"));
+});
+
+test("printed page numbers: a running foot 'Page N of M' gives the page number", () => {
+  const pages = [1, 2, 3, 4].map((n, i) => ({ position: i, pageW: 600, pageH: 800, graphics: [], runs: [run(`Body text of page ${n} goes here and continues.`, 60, 700, 300), run(`Page ${n} of 4`, 60, 30, 60, 9), run("Digital Twin White Paper", 400, 30, 120, 9)] }));
+  const doc = D.buildPdfDocument(pages);
+  assert.deepEqual(doc.pageLabels, ["1", "2", "3", "4"]);
+});

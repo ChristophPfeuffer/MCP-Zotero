@@ -141,6 +141,20 @@ function layoutPage(runs, pageW, pageH, { position = 0 } = {}) {
     if (line) line.runs.push(r);
     else lines.push({ column: r.column, y: r.y, runs: [r] });
   }
+  // A column piece on the same baseline as a spanning line belongs to that
+  // row (e.g. a running head "240 • R. Conradi …" whose name part crosses the
+  // gutter). Kept apart it would sit exactly on the band cut below and be lost.
+  for (const s of lines.filter((l) => l.column === 0)) {
+    const tol = Math.max(1.5, mode(s.runs.map((r) => r.size)) * 0.3);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const l = lines[i];
+      if (l !== s && l.column !== 0 && Math.abs(l.y - s.y) <= tol) {
+        for (const r of l.runs) r.column = 0;
+        s.runs.push(...l.runs);
+        lines.splice(i, 1);
+      }
+    }
+  }
   for (const l of lines) {
     l.runs.sort((a, b) => a.x - b.x);
     let text = "";
@@ -705,7 +719,11 @@ function layoutDiagnostics(pages, elements, doc) {
     if (lines.length < 5) continue;
     // Only elements that look like misread running text: a "table" whose
     // cells hold prose, or a figure whose text lines are mostly prose lines.
-    const proseish = (texts) => texts.length >= 3 && texts.reduce((n, s) => n + s.length, 0) / texts.length > 45;
+    // Table-of-contents lines (dot leaders) are no running text.
+    const proseish = (all) => {
+      const texts = all.filter((s) => !/\.{5,}|(\. ){4,}/.test(s));
+      return texts.length >= 3 && texts.length >= all.length * 0.5 && texts.reduce((n, s) => n + s.length, 0) / texts.length > 45;
+    };
     const suspect = elements.filter((e) => e.position === page.position && (
       (e.kind === "table" && proseish((e.rows || []).flat().filter(Boolean))) ||
       (e.kind === "figure" && proseish(e.textInside || []))));
@@ -795,7 +813,9 @@ function printedPageLabels(pages) {
     for (const l of [...p.lines, ...p.footnotes]) {
       if (!edge(l)) continue;
       const toks = l.text.trim().split(/\s+/);
-      for (const t of new Set([toks[0], toks[toks.length - 1]])) {
+      // "Page 3 of 12" (also "Page 3") anywhere in a running head/foot
+      const pg = l.text.match(/\bpage\s+(\d{1,5})(?:\s+of\s+\d{1,5})?\b/i);
+      for (const t of new Set([toks[0], toks[toks.length - 1], ...(pg ? [pg[1]] : [])])) {
         const kind = pageNumberKind(t);
         if (!kind) continue;
         const v = pageNumberValue(t, kind);
