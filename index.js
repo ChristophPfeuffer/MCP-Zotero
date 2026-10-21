@@ -2074,8 +2074,8 @@ function annotationJson(item, ctx = null) {
   const position = annotationPositionIndex(d);
   const label = d.annotationPageLabel;
   const kind = pageNumberKind(label, { fromPdf: true });
-  if (kind && pageNumberValueOf(label, kind) >= 1) put("page", `p. ${label}`);
-  else if (position !== null) put("page", `pos. ${position + 1}`);
+  if (kind && pageNumberValueOf(label, kind) >= 1) put("page", `p.\u00a0${label}`);
+  else if (position !== null) put("page", `pos.\u00a0${position + 1}`);
   if (ctx && position !== null) put("link", pdfLink(ctx.library, ctx.attachmentKey, position, item.key));
   put("color", d.annotationColor);
   put("text", d.annotationText);
@@ -2411,7 +2411,7 @@ defineTool(
       "break (the link opens its first page; its 'parts' give each page's text with its own 'p.' page and link — cite " +
       "a quote from one part with that part's page), or 'pos. 3' (3rd page of the " +
       "file, where no printed number exists, e.g. a cover) — and 'link', a zotero:// link that opens that " +
-      "page; copy both unchanged into a citation. Web snapshots have neither. Text is normalized: accents that older PDFs store next to the letter " +
+      "page (the space after 'p.', 'pp.' and 'pos.' is a no-break space, U+00A0, so the number never wraps away from it); copy both unchanged into a citation. Web snapshots have neither. Text is normalized: accents that older PDFs store next to the letter " +
       "are put back on it (J ́erˆome -> Jérôme), ligatures are split (ﬁ -> fi). Document-level messages " +
       "(partial index, missing file, …) are always in 'notes'. The layout analysis checks itself: a contradiction " +
       "(text in the PDF but no paragraph, running text read as a table or figure) is reported in 'notes' with the " +

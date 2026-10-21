@@ -182,7 +182,7 @@ test("tools end to end: item_fulltext query/outline (JSON) and plain mode; get_d
     const bad = await client.callTool({ name: "item_fulltext", arguments: { item_key: "ATT1", query: "x", context: 0 } });
     assert.ok(bad.isError, "context below 1 is rejected");
 
-    const el = await client.callTool({ name: "get_document_element", arguments: { attachment_key: "ATT1", page: "pos. 1" } });
+    const el = await client.callTool({ name: "get_document_element", arguments: { attachment_key: "ATT1", page: "pos.\u00a01" } });
     assert.ok(el.isError);
     assert.match(el.content[0].text, /No original file/);
   } finally {
@@ -458,9 +458,9 @@ test("real pdf.js: printed page numbers from the feet — roman front matter, ar
   assert.deepEqual(doc.pageLabels, ["i", "ii", "iii", "1", "2", "3", "4"]);
   assert.equal(doc.pageLabelSource, "layout");
   const body = doc.blocks.find((b) => b.text.startsWith("Body text of page 5"));
-  assert.equal(pageRef(doc, body.position), "p. 2");
+  assert.equal(pageRef(doc, body.position), "p.\u00a02");
   assert.ok(!doc.blocks.some((b) => /^(ii|iii|2|3|4)$/.test(b.text)), "page numbers are furniture, not text");
-  assert.deepEqual(resolvePages(doc, "p. iii").positions, [2]);
+  assert.deepEqual(resolvePages(doc, "p.\u00a0iii").positions, [2]);
   await E.closePdf(r.handle);
 });
 
@@ -469,21 +469,21 @@ test("real pdf.js: appendix pages 'A-1', 'A-2' and 'Index-1' in the feet are pag
   const r = await E.readPdf(makePagedPdf(["1", "2", "3", "A-1", "A-2", "Index-1", "Index-2"]));
   const doc = buildPdfDocument(r.pages, { pageLabels: r.pageLabels });
   assert.deepEqual(doc.pageLabels, ["1", "2", "3", "A-1", "A-2", "Index-1", "Index-2"]);
-  assert.equal(pageRef(doc, 4), "p. A-2");
+  assert.equal(pageRef(doc, 4), "p.\u00a0A-2");
   await E.closePdf(r.handle);
   const r2 = await E.readPdf(makePagedPdf(["DIN A1", "DIN A1", "DIN A1"]));
   assert.equal(buildPdfDocument(r2.pages, { pageLabels: r2.pageLabels }).pageLabels, null);
   await E.closePdf(r2.handle);
 });
 
-test("real pdf.js: a sentence running over a page break is one paragraph cited as 'pp. 40–41'", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+test("real pdf.js: a sentence running over a page break is one paragraph cited as 'pp.\u00a040–41'", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
   const { buildPdfDocument, pageRangeRef } = await import("./document.js");
   const r = await E.readPdf(makePagedPdf(["40", "41", "42"], ["This sentence starts on one page and", "continues on the next one.", "A new paragraph."]));
   const doc = buildPdfDocument(r.pages, { pageLabels: r.pageLabels });
   const joined = doc.blocks.find((b) => b.text.includes("starts on one page and continues on the next one."));
   assert.ok(joined, doc.blocks.map((b) => b.text).join(" | "));
   assert.equal(joined.joined, "across pages");
-  assert.equal(pageRangeRef(doc, joined.position, joined.endPosition), "pp. 40–41");
-  assert.deepEqual(joined.parts.map((p) => [p.text, pageRangeRef(doc, p.position)]), [["This sentence starts on one page and", "p. 40"], ["continues on the next one.", "p. 41"]]);
+  assert.equal(pageRangeRef(doc, joined.position, joined.endPosition), "pp.\u00a040–41");
+  assert.deepEqual(joined.parts.map((p) => [p.text, pageRangeRef(doc, p.position)]), [["This sentence starts on one page and", "p.\u00a040"], ["continues on the next one.", "p.\u00a041"]]);
   await E.closePdf(r.handle);
 });

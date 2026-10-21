@@ -805,17 +805,26 @@ const SERIES_FILL = 2; // pages a section may fill beyond its own (blind folios:
 // number of their own, never a page whose own number of that kind disagrees,
 // never a value below 1 (a cover gets no number). One label (or null) per
 // page; null if no section was found.
+const RUNNING_HEAD_MAX_TOKENS = 12;
+
 function printedPageLabels(pages) {
   const byKey = new Map(); // "kind|offset" -> positions
   const own = new Map(); // position -> {kind: Set(values)}
+  const edgeLines = (p) => [...p.lines, ...p.footnotes].filter((l) => l.furniture || (p.pageH && (l.y > p.pageH * 0.92 || l.y < p.pageH * 0.08)));
+  // every token of a page's running heads/feet: a token that recurs on the
+  // neighbouring page is constant text ("Part 1"), not a page number
+  const edgeToks = new Map(pages.map((p) => [p.position, new Set(edgeLines(p).flatMap((l) => l.text.trim().split(/\s+/)))]));
+  const constant = (pos, t) => [pos - 1, pos + 1].some((q) => edgeToks.get(q)?.has(t));
   for (const p of pages) {
-    const edge = (l) => l.furniture || (p.pageH && (l.y > p.pageH * 0.92 || l.y < p.pageH * 0.08));
-    for (const l of [...p.lines, ...p.footnotes]) {
-      if (!edge(l)) continue;
+    for (const l of edgeLines(p)) {
       const toks = l.text.trim().split(/\s+/);
       // "Page 3 of 12" (also "Page 3") anywhere in a running head/foot
       const pg = l.text.match(/\bpage\s+(\d{1,5})(?:\s+of\s+\d{1,5})?\b/i);
-      for (const t of new Set([toks[0], toks[toks.length - 1], ...(pg ? [pg[1]] : [])])) {
+      // a short running head/foot may carry the number between other text
+      // ("1.05.06  19  OPC 10000-2: Security Model"): every token is a
+      // candidate; only numbers that advance with the page form a series
+      const mid = toks.length <= RUNNING_HEAD_MAX_TOKENS ? toks.slice(1, -1).filter((t) => !constant(p.position, t)) : [];
+      for (const t of new Set([toks[0], toks[toks.length - 1], ...mid, ...(pg ? [pg[1]] : [])])) {
         const kind = pageNumberKind(t);
         if (!kind) continue;
         const v = pageNumberValue(t, kind);
@@ -914,7 +923,7 @@ function choosePageLabels(fromPdf, fromLayout, n) {
 function pageRef(doc, position) {
   if (position === undefined || position === null) return undefined;
   const l = doc && doc.pageLabels && doc.pageLabels[position];
-  return l ? `p. ${l}` : `pos. ${position + 1}`;
+  return l ? `p.\u00a0${l}` : `pos.\u00a0${position + 1}`;
 }
 
 // How a passage over several pages is cited (APA/IEEE: "pp." and a range;
@@ -925,7 +934,7 @@ function pageRangeRef(doc, start, end) {
   if (end === undefined || end === null || end === start) return pageRef(doc, start);
   const a = doc && doc.pageLabels && doc.pageLabels[start];
   const b = doc && doc.pageLabels && doc.pageLabels[end];
-  return a && b ? `pp. ${a}–${b}` : `pos. ${start + 1}–${end + 1}`;
+  return a && b ? `pp.\u00a0${a}–${b}` : `pos.\u00a0${start + 1}–${end + 1}`;
 }
 
 // The page(s) where the searched words of a hit actually are: for a
@@ -968,7 +977,7 @@ function pageNumberingSummary(doc) {
   }
   const span = (a, b) => (a === b ? `${a}` : `${a}–${b}`);
   return runs
-    .map((r) => (r.kind === null ? `pos. ${span(r.from + 1, r.to + 1)}` : `${r.start === r.end ? "p." : "pp."} ${span(r.start, r.end)} (pos. ${span(r.from + 1, r.to + 1)})`))
+    .map((r) => (r.kind === null ? `pos.\u00a0${span(r.from + 1, r.to + 1)}` : `${r.start === r.end ? "p." : "pp."}\u00a0${span(r.start, r.end)} (pos.\u00a0${span(r.from + 1, r.to + 1)})`))
     .join(", ");
 }
 
@@ -987,7 +996,7 @@ function resolvePages(doc, input, { attachmentKey } = {}) {
     if (attachmentKey && link[1] !== attachmentKey) throw new Error(`The link points to attachment '${link[1]}', not '${attachmentKey}'.`);
     const pg = new URLSearchParams(link[2]).get("page");
     if (!/^\d+$/.test(pg || "")) throw new Error("The link has no page=<number>.");
-    return resolvePages(doc, `pos. ${pg}`);
+    return resolvePages(doc, `pos.\u00a0${pg}`);
   }
   const posForm = /^pos\.?\s*/i.test(raw);
   const body = raw.replace(/^(?:pos|pp|p)\.?\s*/i, "");
@@ -996,7 +1005,7 @@ function resolvePages(doc, input, { attachmentKey } = {}) {
   const ambiguous = [];
   const find = (tok) => {
     if (posForm) {
-      if (!/^\d+$/.test(tok) || Number(tok) < 1 || Number(tok) > n) throw new Error(`There is no pos. ${tok}: the file has ${n} pages (pos. 1–${n}).`);
+      if (!/^\d+$/.test(tok) || Number(tok) < 1 || Number(tok) > n) throw new Error(`There is no pos.\u00a0${tok}: the file has ${n} pages (pos. 1–${n}).`);
       return [Number(tok) - 1];
     }
     const hits = [];

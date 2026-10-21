@@ -168,7 +168,9 @@ JSON plus an image of exactly that area rendered from the PDF, or a whole page
 ## Pages: `page` and `link`
 
 Every block, element, hit and annotation carries one page value and a link —
-copy both unchanged into a citation, e.g.
+copy both unchanged into a citation. The space after `p.`, `pp.` and `pos.` is a
+no-break space (U+00A0), so a page number never wraps away from its prefix; the
+`page` argument accepts either space. E.g.
 `([RMD9DVWI] [p. 1](zotero://open-pdf/groups/6606399/items/LCRN49GQ?page=2&annotation=F57R3RMX))`.
 
 - `page` — how the page is cited: `p. 12`, `p. iv`, `p. IV` or `p. A-3` (the

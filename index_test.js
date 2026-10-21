@@ -654,26 +654,26 @@ test("missingFieldNotes: names found in no returned item are reported, with a ca
   assert.deepEqual(missingFieldNotes(["x"], []), [], "no items -> nothing to say about names");
 });
 
-test("annotationJson: page as 'p. <label>' or 'pos. N', link with the annotation, text/comment; absent values left out", async () => {
+test("annotationJson: page as 'p. <label>' or 'pos.\u00a0N', link with the annotation, text/comment; absent values left out", async () => {
   const { annotationJson } = await freshImport({});
   const a = annotationJson({
     key: "AN1",
     data: { itemType: "annotation", annotationType: "highlight", annotationPageLabel: "345", annotationPosition: '{"pageIndex":11}', annotationText: "hi", annotationColor: "#ffd400", annotationComment: "" , tags: [] },
   });
-  assert.deepEqual(a, { key: "AN1", type: "highlight", page: "p. 345", color: "#ffd400", text: "hi" });
+  assert.deepEqual(a, { key: "AN1", type: "highlight", page: "p.\u00a0345", color: "#ffd400", text: "hi" });
   const first = annotationJson({ key: "AN0", data: { annotationType: "note", annotationPosition: '{"pageIndex":0}' } });
-  assert.equal(first.page, "pos. 1", "no label -> the place in the file, counted from 1 (position 0 isn't dropped)");
+  assert.equal(first.page, "pos.\u00a01", "no label -> the place in the file, counted from 1 (position 0 isn't dropped)");
   const roman = annotationJson({ key: "AN2", data: { annotationPageLabel: "xiv", annotationPosition: '{"pageIndex":15}' } });
-  assert.equal(roman.page, "p. xiv");
+  assert.equal(roman.page, "p.\u00a0xiv");
   const appendix = annotationJson({ key: "AN3", data: { annotationPageLabel: "A-3", annotationPosition: '{"pageIndex":40}' } });
-  assert.equal(appendix.page, "p. A-3", "appendix numbering (ISO 7144)");
+  assert.equal(appendix.page, "p.\u00a0A-3", "appendix numbering (ISO 7144)");
   const word = annotationJson({ key: "AN4", data: { annotationPageLabel: "Cover", annotationPosition: '{"pageIndex":0}' } });
-  assert.equal(word.page, "pos. 1", "a word is no page number");
+  assert.equal(word.page, "pos.\u00a01", "a word is no page number");
   const linked = annotationJson(
     { key: "F57R3RMX", data: { annotationPageLabel: "1", annotationPosition: '{"pageIndex":1}' } },
     { library: { type: "groups", id: 6606399 }, attachmentKey: "LCRN49GQ" }
   );
-  assert.deepEqual(linked, { key: "F57R3RMX", page: "p. 1", link: "zotero://open-pdf/groups/6606399/items/LCRN49GQ?page=2&annotation=F57R3RMX" });
+  assert.deepEqual(linked, { key: "F57R3RMX", page: "p.\u00a01", link: "zotero://open-pdf/groups/6606399/items/LCRN49GQ?page=2&annotation=F57R3RMX" });
 });
 
 test("childJson: attachment and note children", async () => {
@@ -2507,7 +2507,7 @@ test("tools end to end: JSON answers from search_items, item_metadata, list_item
     const ann = await call("get_annotations", { attachment_key: "PDF1" });
     assert.equal(ann.status.complete, true);
     assert.equal(ann.status.total, 1);
-    assert.deepEqual(ann.annotations[0], { key: "AN1", type: "highlight", page: "p. 3", link: "zotero://open-pdf/library/items/PDF1?page=3&annotation=AN1", text: "t" });
+    assert.deepEqual(ann.annotations[0], { key: "AN1", type: "highlight", page: "p.\u00a03", link: "zotero://open-pdf/library/items/PDF1?page=3&annotation=AN1", text: "t" });
 
     const libs = await call("list_libraries", {});
     assert.deepEqual(libs.libraries.map((l) => l.name), ["My Library", "DarTwin"]);
@@ -2526,8 +2526,8 @@ test("withPages: every 'position' becomes 'page' + 'link'; usedPos says when a p
   const doc = { source: "file-pdf", pageLabels: [null, "167653"] };
   const lib = { type: "groups", id: 6606399 };
   const r = withPages({ hits: [{ match: { id: "b1", text: "x", position: 1 } }], evidence: [{ kind: "rendered page", position: 0 }] }, doc, "TDML3GI2", lib);
-  assert.deepEqual(r.value.hits[0].match, { id: "b1", text: "x", page: "p. 167653", link: "zotero://open-pdf/groups/6606399/items/TDML3GI2?page=2" });
-  assert.deepEqual(r.value.evidence[0], { kind: "rendered page", page: "pos. 1", link: "zotero://open-pdf/groups/6606399/items/TDML3GI2?page=1" });
+  assert.deepEqual(r.value.hits[0].match, { id: "b1", text: "x", page: "p.\u00a0167653", link: "zotero://open-pdf/groups/6606399/items/TDML3GI2?page=2" });
+  assert.deepEqual(r.value.evidence[0], { kind: "rendered page", page: "pos.\u00a01", link: "zotero://open-pdf/groups/6606399/items/TDML3GI2?page=1" });
   assert.equal(r.usedPos, true);
   assert.equal(pdfLink({ type: "users", id: 1 }, "K", 0), "zotero://open-pdf/library/items/K?page=1");
 });
@@ -2536,5 +2536,5 @@ test("withPages: a block over a page break becomes 'pp. a–b' with the link to 
   const { withPages } = await freshImport({});
   const doc = { source: "file-pdf", pageLabels: ["40", "41"] };
   const r = withPages({ match: { id: "b1", position: 0, endPosition: 1, joined: "across pages" } }, doc, "ATT", { type: "groups", id: 9 });
-  assert.deepEqual(r.value.match, { id: "b1", page: "pp. 40–41", link: "zotero://open-pdf/groups/9/items/ATT?page=1", joined: "across pages" });
+  assert.deepEqual(r.value.match, { id: "b1", page: "pp.\u00a040–41", link: "zotero://open-pdf/groups/9/items/ATT?page=1", joined: "across pages" });
 });
