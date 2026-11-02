@@ -581,3 +581,123 @@ test("a lone number that disagrees with the page's printed number stays text (eq
   assert.ok(/\(7\)/.test(text), "equation number kept");
   assert.ok(!/\b4[1-4]\b/.test(text), "page numbers dropped");
 });
+
+// --- text quality: undecodable fonts, substituted characters, OCR layers ---
+
+const GARBLED = "\u001d\u001e\u0002 \u0006\u0001\u0002\u000e\u0002\u0004\u0005 \u001f\b\u0012 \u0002";
+const ENGLISH_LINE = "The present volume outlines how to describe domains and how to prescribe the requirements of a system.";
+const shift3 = (t) => t.replace(/[a-z]/gi, (c) => {
+  const b = c <= "Z" ? 65 : 97;
+  return String.fromCharCode(((c.charCodeAt(0) - b + 3) % 26) + b);
+});
+function textPage(position, lines, font = "Times", extra = {}) {
+  return { position, pageW: 440, pageH: 666, graphics: [], runs: lines.map((t, i) => ({ str: t, x: 60, y: 600 - i * 13, w: 320, size: 10, font, ...extra })) };
+}
+// a garbled page laid out like the Bjørner book: short runs scattered over the
+// page, some starting right of the middle (looked like two columns before)
+function garbledPage(position) {
+  const runs = [];
+  for (let i = 0; i < 30; i++) {
+    runs.push({ str: GARBLED, x: 60, y: 600 - i * 13, w: 120, size: 10, font: "Type3", type3: true });
+    runs.push({ str: GARBLED, x: 250, y: 600 - i * 13, w: 120, size: 10, font: "Type3", type3: true });
+  }
+  return { position, pageW: 440, pageH: 666, graphics: [], runs };
+}
+
+test("pageTextQuality: control characters make a page unusable, Type 3 counted; little text is not judged; GlyphLessFont is OCR", () => {
+  const q = D.pageTextQuality(garbledPage(0).runs);
+  assert.equal(q.unusable, true);
+  assert.equal(q.type3, q.undecodable);
+  assert.ok(q.undecodable > q.chars * 0.9);
+  assert.equal(D.pageTextQuality(textPage(0, [ENGLISH_LINE]).runs).unusable, false);
+  assert.equal(D.pageTextQuality([{ str: "\u0001\u0002\u0003", font: "Type3" }]).unusable, false, "fewer than 20 characters: not judged");
+  assert.equal(D.pageTextQuality(textPage(0, [ENGLISH_LINE], "GlyphLessFont").runs).fromOcr, true);
+});
+
+test("buildPdfDocument: an undecodable page → blocks 'unidentified', no columns/tables, one note naming the PDF and Type 3 fonts", () => {
+  const good = textPage(0, Array(20).fill(ENGLISH_LINE));
+  const doc = D.buildPdfDocument([good, garbledPage(1)]);
+  assert.deepEqual(doc.twoColumnPages, []);
+  assert.equal(doc.elements.filter((e) => e.kind === "table").length, 0);
+  const onBad = doc.blocks.filter((b) => b.position === 1);
+  assert.ok(onBad.length > 0);
+  assert.ok(onBad.every((b) => b.status === "unidentified"));
+  assert.ok(doc.blocks.filter((b) => b.position === 0).every((b) => b.status !== "unidentified"));
+  assert.deepEqual(doc.textQuality.unusablePages, [1]);
+  assert.equal(doc.textQuality.type3, true);
+  assert.equal(doc.qualityNotes.length, 1);
+  assert.match(doc.qualityNotes[0], /No usable text layer on 1 of 2 pages of the file \(2\)/);
+  assert.match(doc.qualityNotes[0], /Type 3 fonts carry no Unicode mapping/);
+  assert.match(doc.qualityNotes[0], /defect of the PDF itself/);
+  assert.ok(!doc.diagnostics.some((d) => /2\. page of the file/.test(d)), "no layout warning for the undecodable page");
+});
+
+test("buildPdfDocument: normal text gives no quality note; substituted characters give a whole-text note; OCR pages are named", () => {
+  const lines = Array(40).fill(ENGLISH_LINE);
+  const clean = D.buildPdfDocument([textPage(0, lines), textPage(1, lines)]);
+  assert.deepEqual(clean.qualityNotes, []);
+  assert.deepEqual(clean.textQuality.unusablePages, []);
+  const shifted = D.buildPdfDocument([textPage(0, lines.map(shift3)), textPage(1, lines.map(shift3))]);
+  assert.equal(shifted.qualityNotes.length, 1);
+  assert.match(shifted.qualityNotes[0], /The text layer doesn't read as natural language/);
+  assert.ok(shifted.blocks.every((b) => b.status !== "unidentified"), "substitution is judged for the whole text only");
+  const ocr = D.buildPdfDocument([textPage(0, lines, "GlyphLessFont"), textPage(1, lines)]);
+  assert.equal(ocr.qualityNotes.length, 1);
+  assert.match(ocr.qualityNotes[0], /text of 1 of 2 pages comes from OCR .*pages 1\)/);
+});
+
+test("textPlausibility / plausibilityNotes: English and German pass; shifted text and symbol soup are flagged with their own wording", () => {
+  const en = D.textPlausibility(Array(60).fill(ENGLISH_LINE).join(" "));
+  assert.equal(en.substituted, false);
+  assert.equal(en.fewLetters, false);
+  assert.ok(en.stopwordShare > 0.15);
+  const de = D.textPlausibility(Array(60).fill("Der digitale Zwilling wird mit dem physischen Objekt synchronisiert und die Daten werden im Modell gespeichert.").join(" "));
+  assert.equal(de.substituted, false);
+  const sh = D.textPlausibility(shift3(Array(60).fill(ENGLISH_LINE).join(" ")));
+  assert.equal(sh.substituted, true);
+  const soup = D.textPlausibility("' ' ' =9 '9 A $ ' ' => '9' 6 $ ".repeat(300));
+  assert.equal(soup.fewLetters, true);
+  assert.match(D.plausibilityNotes(soup)[0], /Zotero's index holds little readable text: only .* 'Fully indexed' counts processed pages/);
+  assert.match(D.plausibilityNotes(soup, { where: "The text layer", index: false })[0], /fonts probably map glyphs to symbols/);
+  assert.match(D.plausibilityNotes(sh)[0], /Zotero's index doesn't read as natural language/);
+  assert.deepEqual(D.plausibilityNotes(en), []);
+  assert.deepEqual(D.plausibilityNotes(D.textPlausibility("x")), [], "too little text is not judged");
+});
+
+test("positionRanges: file pages counted from 1, runs collapsed, long lists capped", () => {
+  assert.equal(D.positionRanges([4, 5, 6, 8, 10, 11]), "5–7, 9, 11–12");
+  assert.equal(D.positionRanges([0, 2, 4, 6], 2), "1, 3 and 2 more ranges");
+});
+
+test("buildPdfDocument: a page mixing readable paragraphs with a garbled example keeps the readable ones 'original'", () => {
+  const runs = [];
+  for (let i = 0; i < 12; i++) runs.push({ str: GARBLED + GARBLED, x: 60, y: 600 - i * 13, w: 320, size: 10, font: "Times" });
+  for (let i = 0; i < 6; i++) runs.push({ str: ENGLISH_LINE, x: 60, y: 400 - i * 13, w: 320, size: 10, font: "Times" });
+  const doc = D.buildPdfDocument([{ position: 0, pageW: 440, pageH: 666, graphics: [], runs }]);
+  assert.deepEqual(doc.textQuality.unusablePages, [0]);
+  const readable = doc.blocks.filter((b) => b.text.includes("present volume"));
+  const garbled = doc.blocks.filter((b) => b.text.includes("\u001d"));
+  assert.ok(readable.length && readable.every((b) => b.status !== "unidentified"));
+  assert.ok(garbled.length && garbled.every((b) => b.status === "unidentified"));
+  assert.equal(doc.textQuality.type3, false);
+  assert.match(doc.qualityNotes[0], /the PDF's fonts carry no Unicode mapping/);
+});
+
+test("a garbled table of contents with dot leaders is still undecodable (punctuation doesn't dilute the share)", () => {
+  const toc = "\u001a'>'\u001b B\u0002\u0004\u0002\u0001\u0007\u0012 " + "' ".repeat(30) + "\u001b\u0016";
+  const runs = [];
+  for (let i = 0; i < 20; i++) runs.push({ str: toc, x: 60, y: 600 - i * 20, w: 320, size: 10, font: "Type3", type3: true });
+  const doc = D.buildPdfDocument([{ position: 0, pageW: 440, pageH: 666, graphics: [], runs }]);
+  assert.deepEqual(doc.textQuality.unusablePages, [0]);
+  assert.ok(doc.blocks.length > 0 && doc.blocks.every((b) => b.status === "unidentified"));
+});
+
+test("a stray undecodable block on an otherwise readable page is 'unidentified' and named in one note", () => {
+  const runs = Array(20).fill(0).map((_, i) => ({ str: ENGLISH_LINE, x: 60, y: 600 - i * 13, w: 320, size: 10, font: "Times" }));
+  runs.push({ str: "\u0000 \u0001", x: 60, y: 200, w: 20, size: 10, font: "Symbol" });
+  const doc = D.buildPdfDocument([{ position: 0, pageW: 440, pageH: 666, graphics: [], runs }, textPage(1, [ENGLISH_LINE])]);
+  assert.deepEqual(doc.textQuality.unusablePages, []);
+  assert.equal(doc.blocks.filter((b) => b.status === "unidentified").length, 1);
+  assert.equal(doc.qualityNotes.length, 1);
+  assert.match(doc.qualityNotes[0], /^ℹ️ 1 block \(page 1 of the file\) consists mostly of undecodable characters/);
+});

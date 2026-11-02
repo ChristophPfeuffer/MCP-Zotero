@@ -164,6 +164,7 @@ async function readPdf(bytes) {
     const opList = await page.getOperatorList();
     const content = await page.getTextContent();
     const fontNames = {};
+    const type3Fonts = new Set();
     const runs = [];
     for (const it of content.items) {
       if (typeof it.str !== "string") continue;
@@ -172,20 +173,26 @@ async function readPdf(bytes) {
         try {
           const f = page.commonObjs.get(it.fontName);
           name = (f && (f.name || f.loadedName)) || it.fontName;
+          // Type 3 fonts draw their glyphs themselves (often bitmaps from old
+          // TeX workflows) and frequently carry no Unicode mapping — the text
+          // quality check in document.js names them as the cause.
+          if (f && f.isType3Font) type3Fonts.add(it.fontName);
         } catch {
           // font object not available — keep the internal id
         }
         fontNames[it.fontName] = name;
       }
       const t = it.transform;
-      runs.push({
+      const r = {
         str: it.str,
         x: t[4] - x0,
         y: t[5] - y0,
         w: it.width,
         size: Math.round(Math.hypot(t[2], t[3]) * 10) / 10,
         font: fontNames[it.fontName],
-      });
+      };
+      if (type3Fonts.has(it.fontName)) r.type3 = true;
+      runs.push(r);
     }
     pages.push({ position: p - 1, pageW, pageH, runs, graphics: graphicsFromOperators(opList, pdfjs.OPS, pageW, pageH) });
     page.cleanup();

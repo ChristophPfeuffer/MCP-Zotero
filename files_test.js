@@ -521,3 +521,102 @@ test("real pdf.js: the analysed document is kept on disk as <md5>.v<N>.json and 
   assert.deepEqual(c.doc.pageLabels, ["1", "2", "3"]);
   await E.closePdf(c.handle);
 });
+
+// ---------------------------------------------------------------------------
+// Text quality: a Type 3 font without Unicode mapping (old TeX/dvips books)
+// ---------------------------------------------------------------------------
+
+// A real PDF whose text is set in a Type 3 font with meaningless glyph names
+// and no ToUnicode: pdf.js can only return the character codes 1..6 — control
+// characters. Page 2 is set in Helvetica and stays readable.
+function makeType3Pdf() {
+  const procs = [1, 2, 3, 4, 5, 6].map((i) => `0 0 0 0 500 700 d1 0 0 ${300 + i * 20} 700 re f`);
+  const garbled = "<" + "010203040506 ".repeat(6).replace(/ /g, "") + ">";
+  const p1 = [];
+  for (let i = 0; i < 25; i++) p1.push(`BT /T3 10 Tf ${60} ${740 - i * 14} Td ${garbled} Tj ET`);
+  const p2 = [];
+  for (let i = 0; i < 25; i++) p2.push(`BT /F1 10 Tf 60 ${740 - i * 14} Td (The model of the twin is stored in the repository line ${i}.) Tj ET`);
+  const s1 = p1.join("\n");
+  const s2 = p2.join("\n");
+  const objs = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /T3 5 0 R >> >> /Contents 7 0 R >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 6 0 R >> >> /Contents 8 0 R >>",
+    "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 500 700] /FontMatrix [0.001 0 0 0.001 0 0] /FirstChar 1 /LastChar 6 /Widths [500 500 500 500 500 500] " +
+      "/Encoding << /Type /Encoding /Differences [1 /C8 /D6 /CT /CU /CP /CR] >> /CharProcs << /C8 9 0 R /D6 10 0 R /CT 11 0 R /CU 12 0 R /CP 13 0 R /CR 14 0 R >> /Resources << >> >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${Buffer.byteLength(s1)} >>\nstream\n${s1}\nendstream`,
+    `<< /Length ${Buffer.byteLength(s2)} >>\nstream\n${s2}\nendstream`,
+    ...procs.map((p) => `<< /Length ${Buffer.byteLength(p)} >>\nstream\n${p}\nendstream`),
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = [];
+  objs.forEach((o, i) => {
+    offsets.push(Buffer.byteLength(pdf));
+    pdf += `${i + 1} 0 obj\n${o}\nendobj\n`;
+  });
+  const xref = Buffer.byteLength(pdf);
+  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}`;
+  pdf += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(pdf, "latin1");
+}
+
+test("real pdf.js: a Type 3 font without Unicode mapping → runs marked type3, page unusable, note names the PDF; the readable page stays", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+  const { buildPdfDocument } = await import("./document.js");
+  const r = await E.readPdf(makeType3Pdf());
+  assert.ok(r.pages[0].runs.length > 0 && r.pages[0].runs.every((x) => x.type3), JSON.stringify(r.pages[0].runs.slice(0, 2)));
+  assert.ok(r.pages[1].runs.every((x) => !x.type3));
+  const doc = buildPdfDocument(r.pages);
+  assert.deepEqual(doc.textQuality.unusablePages, [0]);
+  assert.equal(doc.textQuality.type3, true);
+  assert.ok(doc.blocks.filter((b) => b.position === 0).every((b) => b.status === "unidentified"));
+  assert.ok(doc.blocks.filter((b) => b.position === 1).every((b) => b.status !== "unidentified"));
+  assert.match(doc.qualityNotes[0], /No usable text layer on 1 of 2 pages of the file \(1\).*Type 3 fonts carry no Unicode mapping/);
+  await E.closePdf(r.handle);
+});
+
+const GARBLED_INDEX = "' ' ' =9 '9 A $ ' ' => '9' 6 $ ".repeat(300) + "\nThe model of the twin is stored in the repository.";
+
+test("loadDocument: an undecodable PDF gets the quality note first, and Zotero's index is checked as a second extractor", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+  const { loadDocument } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const pdf = makeType3Pdf();
+  const serve = (indexText) => async (url) => {
+    const u = new URL(url);
+    if (u.pathname.startsWith("/keys/")) return res({ userID: 1 });
+    if (u.pathname === "/users/1/groups") return res([{ id: 9, data: { name: "DarTwin" } }]);
+    if (u.pathname === "/groups/9/items/ATT1") return res(attachment());
+    if (u.pathname === "/groups/9/items/ATT1/file") return res(pdf);
+    if (u.pathname === "/groups/9/items/ATT1/fulltext") return res({ content: indexText, indexedPages: 2, totalPages: 2 });
+    if (u.pathname.startsWith("/users/1/items/ATT1")) return res("", { status: 404 });
+    throw new Error(`unexpected ${url}`);
+  };
+  globalThis.fetch = serve(GARBLED_INDEX);
+  const a = await loadDocument("ATT1", "group", "9", { source: "file" });
+  assert.equal(a.doc.source, "file-pdf");
+  const i = a.notes.findIndex((n) => /No usable text layer/.test(n));
+  assert.ok(i >= 0, a.notes.join("\n"));
+  assert.match(a.notes[i + 1], /Zotero's index agrees: only [\d.]+% of its non-space characters are letters — the defect is in the PDF/);
+  const fresh = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = serve("The model of the digital twin is stored in the repository and the data is synchronised. ".repeat(40));
+  const b = await fresh.loadDocument("ATT1", "group", "9", { source: "file" });
+  assert.ok(b.notes.some((n) => /Zotero's index has readable text .* try source 'index'/.test(n)), b.notes.join("\n"));
+  await E.closePdf(a.handle);
+  await E.closePdf(b.handle);
+});
+
+test("loadDocument from Zotero's index: garbled index text is reported although it is 'fully indexed'", async () => {
+  const { loadDocument } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = async (url) => {
+    const u = new URL(url);
+    if (u.pathname.startsWith("/keys/")) return res({ userID: 1 });
+    if (u.pathname === "/users/1/groups") return res([{ id: 9, data: { name: "DarTwin" } }]);
+    if (u.pathname === "/groups/9/items/ATT1/fulltext") return res({ content: GARBLED_INDEX, indexedPages: 774, totalPages: 774 });
+    if (u.pathname.startsWith("/users/1/items/ATT1")) return res("", { status: 404 });
+    throw new Error(`unexpected ${url}`);
+  };
+  const { doc, notes } = await loadDocument("ATT1", "group", "9", { source: "index" });
+  assert.equal(doc.source, "zotero-index");
+  assert.ok(notes.some((n) => /Fully indexed: 774 of 774 pages/.test(n)));
+  assert.ok(notes.some((n) => /Zotero's index holds little readable text: only .* 'Fully indexed' counts processed pages/.test(n)), notes.join("\n"));
+});

@@ -95,7 +95,7 @@ function mode(values) {
 
 // runs: [{str, x, y, w, size, font}] in PDF user space (y = baseline, origin
 // bottom-left). Returns lines in reading order plus page facts.
-function layoutPage(runs, pageW, pageH, { position = 0 } = {}) {
+function layoutPage(runs, pageW, pageH, { position = 0, singleColumn = false } = {}) {
   const rs = runs.filter((r) => typeof r.str === "string" && r.str.trim() !== "");
   if (rs.length === 0) return { position, pageW, pageH, lines: [], footnotes: [], edges: {}, twoColumns: false, gutter: null, bodySize: null, textless: true };
 
@@ -126,7 +126,9 @@ function layoutPage(runs, pageW, pageH, { position = 0 } = {}) {
   }
   const leftN = rs.filter((r) => r.x + r.w <= gutter).length;
   const rightN = rs.filter((r) => r.x >= gutter).length;
-  const twoColumns = best <= rs.length * 0.05 && leftN > rs.length * 0.2 && rightN > rs.length * 0.2;
+  // singleColumn: a page whose text can't be decoded (see pageTextQuality) —
+  // its runs are no reliable evidence for columns.
+  const twoColumns = !singleColumn && best <= rs.length * 0.05 && leftN > rs.length * 0.2 && rightN > rs.length * 0.2;
 
   for (const r of rs) {
     r.column = !twoColumns ? 1 : r.x < gutter && r.x + r.w > gutter ? 0 : r.x + r.w <= gutter ? 1 : 2;
@@ -248,7 +250,7 @@ function markFullWidthRows(rs, pageW) {
 
 // Version of the layout/page-number analysis. Analysed documents are cached
 // on disk under this version: bump it whenever the analysis changes its result.
-const ANALYSIS_VERSION = 2;
+const ANALYSIS_VERSION = 3;
 
 // Edge lines: the running heads/feet of a page, found by their position
 // relative to the text — not only by a narrow margin band (an ACM preprint's
@@ -794,15 +796,226 @@ function assignHeadingLevels(blocks) {
   return blocks;
 }
 
+// ---------------------------------------------------------------------------
+// Text quality: is the text layer the document's real text?
+// ---------------------------------------------------------------------------
+//
+// A PDF can render perfectly, be "fully indexed" by Zotero and still have an
+// unusable text layer. Two kinds are known:
+// - undecodable: fonts without a Unicode mapping (typically Type 3 bitmap
+//   fonts from old TeX workflows, dvips → Distiller) give control characters
+//   instead of letters;
+// - substituted: a wrong font encoding gives printable but wrong letters
+//   ("0RGHO $FFHVV" for "Model Access").
+// Both are defects of the file, not of the analysis — every extractor reads
+// the same character codes. They are detected and reported here, never
+// repaired. Undecodable text is judged per page (columns, tables) and per
+// block (status 'unidentified'); substitution only for the whole text, since
+// a single page of code, formulas or references can look implausible too.
+// The undecodable share is taken among letters, digits and undecodable
+// characters only: punctuation is left out, because garbled tables of
+// contents keep their dot leaders ("' ' ' '") and would dilute the share.
+
+const UNDECODABLE_CHAR = /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\ufffd]/u; // control codes (not tab/line breaks), U+FFFD
+const UNDECODABLE_SHARE = 0.3; // of the letters, digits and undecodable characters of a page or block
+const QUALITY_MIN_CHARS = 20; // pages with less text are not judged
+const OCR_FONT = /glyphless/i; // Tesseract's invisible font (OCRmyPDF and others)
+
+const CORE_CHAR = /[\p{L}\p{N}]/u;
+
+// Share of undecodable characters among the letters, digits and undecodable
+// characters of a text.
+function undecodableShare(text) {
+  let core = 0;
+  let bad = 0;
+  for (const ch of String(text || "")) {
+    if (UNDECODABLE_CHAR.test(ch)) {
+      bad++;
+      core++;
+    } else if (CORE_CHAR.test(ch)) core++;
+  }
+  return core ? bad / core : 0;
+}
+
+// Per raw page (pdf.js runs): how many non-space characters, how many of them
+// undecodable (and how many of those from Type 3 fonts), how many in an OCR font.
+function pageTextQuality(runs) {
+  let chars = 0;
+  let core = 0;
+  let undecodable = 0;
+  let type3 = 0;
+  let ocr = 0;
+  for (const r of runs || []) {
+    if (typeof r.str !== "string") continue;
+    const ocrFont = OCR_FONT.test(r.font || "");
+    for (const ch of r.str) {
+      if (UNDECODABLE_CHAR.test(ch)) {
+        chars++;
+        core++;
+        undecodable++;
+        if (r.type3) type3++;
+        if (ocrFont) ocr++;
+        continue;
+      }
+      if (/\s/u.test(ch)) continue;
+      chars++;
+      if (ocrFont) ocr++;
+      if (CORE_CHAR.test(ch)) core++;
+    }
+  }
+  return {
+    chars,
+    core,
+    undecodable,
+    type3,
+    ocr,
+    unusable: chars >= QUALITY_MIN_CHARS && undecodable >= core * UNDECODABLE_SHARE,
+    fromOcr: chars >= QUALITY_MIN_CHARS && ocr >= chars * 0.5,
+  };
+}
+
+// Function words of the languages in the library (2+ letters: one-letter
+// words match too easily by chance). Running text has well above 15% of them;
+// text with substituted characters almost none.
+const STOPWORDS = new Set(
+  (
+    "the of and to in is that for it as with be on are by this an which or from at not can we these its has have was were " +
+    "der die das und ist den von zu mit des nicht ein eine auf für sich im dem auch als es werden wird sind oder bei " +
+    "le la les et des est une du en que dans pour qui sur par " +
+    "el los las de del por con una se al lo " +
+    "il di che per della sono un non " +
+    "het een van op voor"
+  ).split(" ")
+);
+const PLAUSIBLE_MIN_WORDS = 300;
+const PLAUSIBLE_STOPWORD_SHARE = 0.03;
+const PLAUSIBLE_MIN_CHARS = 2000;
+const PLAUSIBLE_LETTER_SHARE = 0.5;
+
+// Whole-text plausibility: share of letters among non-space characters, and
+// share of function words among Latin-script words.
+function textPlausibility(text) {
+  let chars = 0;
+  let letters = 0;
+  for (const ch of String(text || "")) {
+    if (/\s/u.test(ch)) continue;
+    chars++;
+    if (/\p{L}/u.test(ch)) letters++;
+  }
+  const words = String(text || "").toLowerCase().match(/[a-zß-öø-ÿ]{2,}/g) || [];
+  const stop = words.filter((w) => STOPWORDS.has(w)).length;
+  const letterShare = chars ? letters / chars : 1;
+  const stopwordShare = words.length ? stop / words.length : 1;
+  return {
+    chars,
+    letterShare,
+    words: words.length,
+    stopwordShare,
+    fewLetters: chars >= PLAUSIBLE_MIN_CHARS && letterShare < PLAUSIBLE_LETTER_SHARE,
+    substituted: words.length >= PLAUSIBLE_MIN_WORDS && stopwordShare < PLAUSIBLE_STOPWORD_SHARE,
+  };
+}
+
+const pct = (x) => `${Math.round(x * 1000) / 10}%`;
+
+// 0-based positions → "5–39, 41, 43–48" (pages of the file, counted from 1).
+function positionRanges(positions, max = 12) {
+  const sorted = [...new Set(positions)].sort((a, b) => a - b);
+  const ranges = [];
+  for (const p of sorted) {
+    const last = ranges[ranges.length - 1];
+    if (last && p === last[1] + 1) last[1] = p;
+    else ranges.push([p, p]);
+  }
+  const text = ranges.slice(0, max).map(([a, b]) => (a === b ? `${a + 1}` : `${a + 1}–${b + 1}`)).join(", ");
+  return ranges.length > max ? `${text} and ${ranges.length - max} more ranges` : text;
+}
+
+// Notes from textPlausibility. `where` names the text in the message; `index`:
+// the text is Zotero's index (which drops control characters, so undecodable
+// fonts show up there as text with few letters).
+function plausibilityNotes(pl, { where = "Zotero's index", index = true } = {}) {
+  const out = [];
+  if (pl.fewLetters) {
+    out.push(
+      index
+        ? `⚠️ ${where} holds little readable text: only ${pct(pl.letterShare)} of its non-space characters are letters. ` +
+            `'Fully indexed' counts processed pages, not readable text — the PDF probably has no usable text layer ` +
+            `(fonts without Unicode mapping). Check a page image (get_document_element) before relying on a search result.`
+        : `⚠️ ${where} holds little readable text: only ${pct(pl.letterShare)} of its non-space characters are letters — ` +
+            `the PDF's fonts probably map glyphs to symbols instead of letters. Compare with a page image (get_document_element) before quoting.`
+    );
+  } else if (pl.substituted) {
+    out.push(
+      `⚠️ ${where} doesn't read as natural language: only ${pct(pl.stopwordShare)} of its words are common function words ` +
+        `(the, and, der, und …; running text has well above 15%). The PDF's font encoding probably maps glyphs to the wrong ` +
+        `characters (e.g. "0RGHO $FFHVV" for "Model Access"): a search for a phrase can fail although the phrase is in the document. ` +
+        `Compare with a page image (get_document_element) before quoting.`
+    );
+  }
+  return out;
+}
+
+// Quality report of an analysed PDF: which pages are unusable, which come
+// from OCR, and the notes for the user.
+function pdfTextQuality(quality, blocks) {
+  const unusable = quality.map((q, i) => (q.unusable ? i : -1)).filter((i) => i >= 0);
+  const ocrPages = quality.map((q, i) => (q.fromOcr ? i : -1)).filter((i) => i >= 0);
+  const bad = unusable.reduce((n, i) => n + quality[i].undecodable, 0);
+  const all = unusable.reduce((n, i) => n + quality[i].core, 0);
+  const type3 = unusable.reduce((n, i) => n + quality[i].type3, 0);
+  const fromType3 = bad > 0 && type3 >= bad * 0.5;
+  const usableText = blocks.filter((b) => b.status !== "unidentified").map((b) => b.text).join("\n");
+  const pl = textPlausibility(usableText);
+  const notes = [];
+  if (unusable.length) {
+    notes.push(
+      `⚠️ No usable text layer on ${unusable.length} of ${quality.length} pages of the file (${positionRanges(unusable)}): ` +
+        `${pct(bad / all)} of their letters and digits are control codes — the PDF's ${fromType3 ? "Type 3 fonts carry" : "fonts carry"} ` +
+        `no Unicode mapping. This is a defect of the PDF itself, not of the analysis (every extractor reads the same codes). ` +
+        `Blocks whose text is mostly control codes have status 'unidentified'; read those pages with get_document_element (page image). ` +
+        `Fix: repair the fonts' ToUnicode mapping or OCR the file.`
+    );
+  }
+  const unusableSet = new Set(unusable);
+  const strays = blocks.filter((b) => b.status === "unidentified" && !unusableSet.has(b.position));
+  if (strays.length) {
+    notes.push(
+      `ℹ️ ${strays.length} ${unusable.length ? "further " : ""}block${strays.length === 1 ? "" : "s"} (${new Set(strays.map((b) => b.position)).size === 1 ? "page" : "pages"} ${positionRanges(strays.map((b) => b.position))} of the file) ` +
+        `consist${strays.length === 1 ? "s" : ""} mostly of undecodable characters (control codes or U+FFFD, e.g. a symbol font without Unicode mapping) ` +
+        `and ${strays.length === 1 ? "has" : "have"} status 'unidentified' — check against the page image (get_document_element).`
+    );
+  }
+  notes.push(...plausibilityNotes(pl, { where: unusable.length ? "The rest of the text layer" : "The text layer", index: false }));
+  if (ocrPages.length) {
+    notes.push(
+      `ℹ️ The text of ${ocrPages.length} of ${quality.length} pages comes from OCR (invisible GlyphLessFont layer; pages ${positionRanges(ocrPages)}): ` +
+        `it can contain recognition errors — check quotes against the page image (get_document_element).`
+    );
+  }
+  return {
+    unusablePages: unusable,
+    undecodableShare: all ? bad / all : 0,
+    type3: fromType3,
+    ocrPages,
+    letterShare: pl.letterShare,
+    stopwordShare: pl.stopwordShare,
+    substituted: pl.substituted,
+    notes,
+  };
+}
+
 // Whole PDF: pages = [{position, pageW, pageH, runs, graphics}] from the reader.
 function buildPdfDocument(rawPages, { tagged = false, pageLabels = null } = {}) {
-  const pages = rawPages.map((p) => layoutPage(p.runs, p.pageW, p.pageH, { position: p.position }));
+  const quality = rawPages.map((p) => pageTextQuality(p.runs));
+  const pages = rawPages.map((p, i) => layoutPage(p.runs, p.pageW, p.pageH, { position: p.position, singleColumn: quality[i].unusable }));
   markFurniture(pages);
   const elements = [];
   pages.forEach((page, i) => {
     const raw = rawPages[i];
     const els = attachElements(page, raw.graphics || []);
-    els.push(...detectTables(page));
+    // tables are found from aligned text — undecodable text proves nothing
+    if (!quality[i].unusable) els.push(...detectTables(page));
     attachCaptions(page, els);
     if (page.textless && (raw.graphics || []).length) {
       els.push({ kind: "page-without-text", position: page.position, box: [0, 0, page.pageW, page.pageH], status: "unidentified", how: "no text layer (scanned?)" });
@@ -810,9 +1023,19 @@ function buildPdfDocument(rawPages, { tagged = false, pageLabels = null } = {}) 
     elements.push(...els);
   });
   const blocks = assignHeadingLevels(blocksFromPages(pages));
+  // blocks whose own text is mostly control characters are not the
+  // document's text — 'unidentified', to be read from the page image. Judged
+  // per block, not per page: a page can mix readable paragraphs with an
+  // embedded garbled example (seen in a German textbook).
+  const unusable = new Set(quality.map((q, i) => (q.unusable ? pages[i].position : -1)).filter((p) => p >= 0));
+  for (const b of blocks) if (undecodableShare(b.text) >= UNDECODABLE_SHARE) b.status = "unidentified";
   const doc = finalize({ source: "file-pdf", readingOrder: "layout", tagged, pages: pages.length, blocks, elements, twoColumnPages: pages.filter((p) => p.twoColumns).map((p) => p.position) });
   doc.textRuns = rawPages.reduce((n, p) => n + (p.runs || []).filter((r) => typeof r.str === "string" && r.str.trim()).length, 0);
-  doc.diagnostics = layoutDiagnostics(pages, elements, doc);
+  const tq = pdfTextQuality(quality, blocks);
+  doc.qualityNotes = tq.notes;
+  delete tq.notes;
+  doc.textQuality = tq;
+  doc.diagnostics = layoutDiagnostics(pages, elements, doc, unusable);
   const chosen = choosePageLabels(pageLabels, printedPageLabels(pages), pages.length);
   doc.pageLabels = chosen ? chosen.labels : null;
   doc.pageLabelSource = chosen ? chosen.via : null;
@@ -824,12 +1047,12 @@ function buildPdfDocument(rawPages, { tagged = false, pageLabels = null } = {}) 
 // taken into a figure or table, or the whole file yields no paragraph although
 // it has text, that contradiction is reported (with the element responsible)
 // so the result can be checked against the page image or Zotero's index.
-function layoutDiagnostics(pages, elements, doc) {
+function layoutDiagnostics(pages, elements, doc, unusable = new Set()) {
   const out = [];
   for (const page of pages) {
     const lines = [...page.lines, ...page.footnotes].filter((l) => !l.furniture);
     const taken = lines.filter((l) => l.inElement).length;
-    if (lines.length < 5) continue;
+    if (lines.length < 5 || unusable.has(page.position)) continue; // undecodable pages: reported by the text quality check
     // Only elements that look like misread running text: a "table" whose
     // cells hold prose, or a figure whose text lines are mostly prose lines.
     // Table-of-contents lines (dot leaders) are no running text.
@@ -1502,6 +1725,10 @@ export {
   pageNumberValue,
   markEdgeLines,
   bareToken,
+  pageTextQuality,
+  textPlausibility,
+  plausibilityNotes,
+  positionRanges,
   ANALYSIS_VERSION,
   toRoman,
   pageRef,

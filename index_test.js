@@ -1753,15 +1753,27 @@ test("auditLibraryCompleteness: checkNoAttachment: false skips that fetch entire
   assert.ok(result.indexAudit);
 });
 
-test("auditLibraryCompleteness: checkNoIndex and checkPartial both false skips the index-audit fetch entirely", async () => {
+test("auditLibraryCompleteness: checkNoIndex, checkPartial and checkImplausible all false skips the index-audit fetch entirely", async () => {
   const { auditLibraryCompleteness } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
   globalThis.fetch = fakeFetchQueue([
     // only the no-attachment call should happen
     { status: 200, body: JSON.stringify([]) },
   ]);
-  const result = await auditLibraryCompleteness("group", "6606399", { checkNoIndex: false, checkPartial: false });
+  const result = await auditLibraryCompleteness("group", "6606399", { checkNoIndex: false, checkPartial: false, checkImplausible: false });
   assert.ok(result.noAttachment);
   assert.equal(result.indexAudit, null);
+});
+
+test("auditLibraryCompleteness: checkImplausible alone still runs the index audit (it reads the same /fulltext answers)", async () => {
+  const { auditLibraryCompleteness } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = fakeFetchQueue([
+    { status: 200, body: JSON.stringify([]) }, // no-attachment: none
+    { status: 200, body: JSON.stringify([{ key: "P1", data: { itemType: "attachment", contentType: "application/pdf", title: "Book" } }]) },
+    { status: 200, body: JSON.stringify({ content: "' ' =9 $ ".repeat(500), indexedPages: 9, totalPages: 9 }) },
+  ]);
+  const result = await auditLibraryCompleteness("group", "6606399", { checkNoIndex: false, checkPartial: false });
+  assert.ok(result.indexAudit);
+  assert.equal(result.indexAudit.libraries[0].results[0].implausible.why, "few letters");
 });
 
 test("auditLibraryCompleteness: respects stopAtFirstPartial for the index-audit portion", async () => {
@@ -1806,7 +1818,7 @@ test("formatCompletenessReport: renders both sections with correct counts", asyn
   const text = formatCompletenessReport(completeness);
   assert.ok(text.includes("Case 1"));
   assert.ok(text.includes("Missing file"));
-  assert.ok(text.includes("Case 2 & 3"));
+  assert.ok(text.includes("Case 2–4"));
   assert.ok(text.includes("Partially indexed: 1"));
 });
 
@@ -2537,4 +2549,70 @@ test("withPages: a block over a page break becomes 'pp. a–b' with the link to 
   const doc = { source: "file-pdf", pageLabels: ["40", "41"] };
   const r = withPages({ match: { id: "b1", position: 0, endPosition: 1, joined: "across pages" } }, doc, "ATT", { type: "groups", id: 9 });
   assert.deepEqual(r.value.match, { id: "b1", page: "pp.\u00a040–41", link: "zotero://open-pdf/groups/9/items/ATT?page=1", joined: "across pages" });
+});
+
+test("auditOneLibrary: an indexed attachment whose text is garbled is marked implausible; normal text and short text are not", async () => {
+  const { auditOneLibrary } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const lib = { type: "groups", id: "1", name: "DarTwin" };
+  const english = "The model of the digital twin is synchronised with the physical asset and the data is stored in a repository. ".repeat(40);
+  const shifted = english.replace(/[a-z]/gi, (c) => {
+    const b = c <= "Z" ? 65 : 97;
+    return String.fromCharCode(((c.charCodeAt(0) - b + 3) % 26) + b);
+  });
+  const symbols = "' ' ' =9 '9 A $ ' ' => '9' 6 $ ".repeat(300) + " Software Engineering";
+  globalThis.fetch = fakeFetchQueue([
+    {
+      status: 200,
+      body: JSON.stringify([
+        { key: "P1", data: { itemType: "attachment", contentType: "application/pdf", title: "Good" } },
+        { key: "P2", data: { itemType: "attachment", contentType: "application/pdf", title: "Shifted" } },
+        { key: "P3", data: { itemType: "attachment", contentType: "application/pdf", title: "Type 3 book" } },
+        { key: "P4", data: { itemType: "attachment", contentType: "application/pdf", title: "Short" } },
+      ]),
+    },
+    { status: 200, body: JSON.stringify({ content: english, indexedPages: 10, totalPages: 10 }) },
+    { status: 200, body: JSON.stringify({ content: shifted, indexedPages: 10, totalPages: 10 }) },
+    { status: 200, body: JSON.stringify({ content: symbols, indexedPages: 774, totalPages: 774 }) },
+    { status: 200, body: JSON.stringify({ content: "x", indexedPages: 1, totalPages: 1 }) },
+  ]);
+  const { results } = await auditOneLibrary(lib);
+  assert.equal(results.length, 4);
+  assert.equal(results[0].implausible, undefined);
+  assert.equal(results[1].implausible.why, "no function words");
+  assert.equal(results[2].implausible.why, "few letters");
+  assert.equal(results[3].implausible, undefined);
+  for (const r of results) assert.equal(r.status, "full");
+});
+
+test("auditOneLibrary: checkImplausible: false leaves garbled text unmarked", async () => {
+  const { auditOneLibrary } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const lib = { type: "groups", id: "1", name: "DarTwin" };
+  globalThis.fetch = fakeFetchQueue([
+    { status: 200, body: JSON.stringify([{ key: "P1", data: { itemType: "attachment", contentType: "application/pdf", title: "Book" } }]) },
+    { status: 200, body: JSON.stringify({ content: "' ' =9 $ ".repeat(500), indexedPages: 9, totalPages: 9 }) },
+  ]);
+  const { results } = await auditOneLibrary(lib, { checkImplausible: false });
+  assert.equal(results[0].implausible, undefined);
+});
+
+test("formatCoverageReport: counts and lists implausible indexed attachments with the reason", async () => {
+  const { formatCoverageReport } = await freshImport({});
+  const text = formatCoverageReport({
+    stoppedEarly: false,
+    librariesSkipped: 0,
+    libraries: [
+      {
+        library: { type: "groups", id: "1", name: "DarTwin" },
+        stoppedEarly: false,
+        totalAttachments: 2,
+        results: [
+          { key: "A", title: "Full doc", status: "full", pct: 100 },
+          { key: "EYIHK836", title: "Software Engineering 3", status: "full", pct: 100, implausible: { why: "few letters", letterShare: 0.185, stopwordShare: 0.04 } },
+        ],
+      },
+    ],
+  });
+  assert.ok(text.includes("Fully indexed: 2"));
+  assert.ok(text.includes("not the document's real text: 1"));
+  assert.ok(text.includes("only 18.5% letters — Software Engineering 3 (EYIHK836)"));
 });

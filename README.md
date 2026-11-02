@@ -126,6 +126,26 @@ downloads the original file and analyses it, answering in JSON:
   but yields no paragraph, `notes` names the page and the element responsible
   (at most three pages in full, the rest as a page list). With no paragraph from
   the file, Zotero's index is compared: if it has text, it is used instead.
+- **Text check:** the text itself is checked, because a PDF can render perfectly
+  and be "fully indexed" by Zotero while its text layer is garbage — a defect of
+  the PDF, not of the analysis (every extractor reads the same character codes):
+  - *Undecodable:* fonts without Unicode mapping (typically Type 3 bitmap fonts
+    from old TeX/dvips workflows) give control characters. A page where at least
+    30% of the letters, digits and control codes are control codes is reported
+    with its page numbers ("No usable text layer on N of M pages"), and is left
+    out of column, table and layout checks; every block whose own text is mostly
+    control codes gets `status: "unidentified"` (read it from the page image).
+    Zotero's index is then compared as a second extractor ("agrees" → the PDF).
+  - *Substituted:* a wrong font encoding gives printable but wrong letters
+    ("0RGHO $FFHVV" for "Model Access"). Judged for the whole text only: fewer
+    than 3% common function words (en/de/fr/es/it/nl, ≥ 300 words) or fewer than
+    50% letters (≥ 2000 characters) → a note; a phrase search can fail although
+    the phrase is in the document.
+  - *OCR:* pages whose text is in Tesseract's invisible `GlyphLessFont` are named,
+    since OCR text can contain recognition errors.
+  The same plausibility check runs on Zotero's index when it is used, and in
+  `audit_index_coverage` / `search_items(check_library_coverage)` as a fourth
+  case, `check_implausible` (default on; costs no extra requests).
 - **Web snapshots (parse5):** headings, paragraphs, tables, images straight from
   the HTML (also from Zotero's ZIP snapshots). No page numbers.
 - **Fallback:** no stored file, a link-only attachment, or a file that can't be
@@ -143,7 +163,7 @@ alone it returns the text blocks of those pages), `source` (`auto`/`file`/`index
 Every block and element has a `status`: `original` (content and structure as in
 the source), `inferred` (content from the source, structure derived from the
 layout — check with the evidence image), `unidentified` (no interpretation,
-image only). Text is normalized silently: accents stored next to their letter are put back on it
+image only — also text that is mostly control codes, see *Text check*). Text is normalized silently: accents stored next to their letter are put back on it
 (`J ́erˆome` → `Jérôme`), ligatures are split (`ﬁ` → `fi`).
 
 **Headings and numbering.** A numbered heading is judged by its sequence, not

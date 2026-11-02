@@ -24,7 +24,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
-import { buildPdfDocument, buildHtmlDocument, buildIndexDocument, search as searchDocument, outline as outlineDocument, locateChapter, restrictDocument, pageNumberKind, pageNumberValue as pageNumberValueOf, pageRef, pageRangeRef, resolvePages, restrictToPositions, blockJson, ANALYSIS_VERSION } from "./document.js";
+import { buildPdfDocument, buildHtmlDocument, buildIndexDocument, search as searchDocument, outline as outlineDocument, locateChapter, restrictDocument, pageNumberKind, pageNumberValue as pageNumberValueOf, pageRef, pageRangeRef, resolvePages, restrictToPositions, blockJson, textPlausibility, plausibilityNotes, ANALYSIS_VERSION } from "./document.js";
 import { readPdf, openPdfDocument, renderRegion, snapshotHtml, parseHtml, isZip, closePdf } from "./pdf-engine.js";
 
 const API_KEY = process.env.ZOTERO_API_KEY || "";
@@ -526,7 +526,13 @@ async function resolveTargetLibraries(explicitType, explicitId) {
 // calls it costs to learn that. Pass stopAtFirstPartial: false for the full
 // picture instead (e.g. before a big cleanup pass where you want the
 // complete list, not just confirmation that a problem exists).
-async function auditOneLibrary(lib, { stopAtFirstPartial = true } = {}) {
+//
+// checkImplausible (default true, costs nothing — the /fulltext answer already
+// carries the text): an indexed attachment whose text has few letters or
+// almost no common function words is marked `implausible` — "fully indexed"
+// but not the document's real text (fonts without Unicode mapping, or a wrong
+// font encoding). This is about correctness, the other checks about coverage.
+async function auditOneLibrary(lib, { stopAtFirstPartial = true, checkImplausible = true } = {}) {
   const attachments = await fetchIndexableAttachments(lib.type, lib.id);
   const results = [];
   for (const att of attachments) {
@@ -535,7 +541,14 @@ async function auditOneLibrary(lib, { stopAtFirstPartial = true } = {}) {
     try {
       const data = await singleFetch(lib.type, lib.id, `/items/${encodeURIComponent(key)}/fulltext?format=json`);
       const classified = classifyIndexCompleteness(data || {});
-      results.push({ key, title, ...classified });
+      const entry = { key, title, ...classified };
+      if (checkImplausible && data && data.content) {
+        const pl = textPlausibility(data.content);
+        if (pl.fewLetters || pl.substituted) {
+          entry.implausible = { why: pl.fewLetters ? "few letters" : "no function words", letterShare: pl.letterShare, stopwordShare: pl.stopwordShare };
+        }
+      }
+      results.push(entry);
       if (stopAtFirstPartial && classified.status === "partial") {
         return { library: lib, results, stoppedEarly: true, totalAttachments: attachments.length };
       }
@@ -550,12 +563,12 @@ async function auditOneLibrary(lib, { stopAtFirstPartial = true } = {}) {
   return { library: lib, results, stoppedEarly: false, totalAttachments: attachments.length };
 }
 
-async function auditIndexCoverage(library_type, library_id, { stopAtFirstPartial = true } = {}) {
+async function auditIndexCoverage(library_type, library_id, { stopAtFirstPartial = true, checkImplausible = true } = {}) {
   const targetLibs = await resolveTargetLibraries(library_type, library_id);
   const libraries = [];
   let stoppedEarly = false;
   for (const lib of targetLibs) {
-    const libResult = await auditOneLibrary(lib, { stopAtFirstPartial });
+    const libResult = await auditOneLibrary(lib, { stopAtFirstPartial, checkImplausible });
     libraries.push(libResult);
     if (stopAtFirstPartial && libResult.stoppedEarly) {
       stoppedEarly = true;
@@ -573,6 +586,7 @@ function formatCoverageReport({ libraries, stoppedEarly, librariesSkipped }) {
     const noIndex = results.filter((r) => r.status === "no-index");
     const unknown = results.filter((r) => r.status === "unknown-extent").length;
     const errors = results.filter((r) => r.status === "error").length;
+    const implausible = results.filter((r) => r.implausible);
 
     const lines = [`## ${libLabel}`];
     if (libStoppedEarly) {
@@ -589,6 +603,7 @@ function formatCoverageReport({ libraries, stoppedEarly, librariesSkipped }) {
       `  · No full-text index at all: ${noIndex.length}`,
       `  ? Unknown extent (Zotero reported no indexedPages/totalPages): ${unknown}`
     );
+    if (implausible.length > 0) lines.push(`  ⚠ Indexed, but the text is not the document's real text: ${implausible.length}`);
     if (errors > 0) lines.push(`  ✘ Errors while checking: ${errors}`);
 
     if (partial.length > 0) {
@@ -602,6 +617,22 @@ function formatCoverageReport({ libraries, stoppedEarly, librariesSkipped }) {
       if (sorted.length > shown.length) {
         lines.push(`  ...and ${sorted.length - shown.length} more partially-indexed item(s) not shown.`);
       }
+    }
+
+    if (implausible.length > 0) {
+      const shownCap = 20;
+      const shown = implausible.slice(0, shownCap);
+      lines.push(
+        "",
+        "Indexed, but implausible text (fonts without Unicode mapping or a wrong font encoding — a search can miss " +
+          "text that is in the document; check with item_fulltext and a page image, fix the PDF):"
+      );
+      for (const r of shown) {
+        const share = (x) => `${Math.round(x * 1000) / 10}%`;
+        const why = r.implausible.why === "few letters" ? `only ${share(r.implausible.letterShare)} letters` : `only ${share(r.implausible.stopwordShare)} function words`;
+        lines.push(`  - ${why} — ${r.title} (${r.key})`);
+      }
+      if (implausible.length > shown.length) lines.push(`  ...and ${implausible.length - shown.length} more not shown.`);
     }
 
     if (noIndex.length > 0) {
@@ -720,14 +751,14 @@ function filterPartiallyIndexed(auditResult) {
 async function auditLibraryCompleteness(
   library_type,
   library_id,
-  { checkNoAttachment = true, checkNoIndex = true, checkPartial = true, stopAtFirstPartial = true } = {}
+  { checkNoAttachment = true, checkNoIndex = true, checkPartial = true, checkImplausible = true, stopAtFirstPartial = true } = {}
 ) {
   const result = { noAttachment: null, indexAudit: null };
   if (checkNoAttachment) {
     result.noAttachment = await findItemsWithoutAttachments(library_type, library_id);
   }
-  if (checkNoIndex || checkPartial) {
-    result.indexAudit = await auditIndexCoverage(library_type, library_id, { stopAtFirstPartial });
+  if (checkNoIndex || checkPartial || checkImplausible) {
+    result.indexAudit = await auditIndexCoverage(library_type, library_id, { stopAtFirstPartial, checkImplausible });
   }
   return result;
 }
@@ -764,7 +795,7 @@ function formatCompletenessReport({ noAttachment, indexAudit }, { checkNoIndex =
         }),
       })),
     };
-    sections.push(["## Case 2 & 3 — Attachments that exist but aren't (fully) indexed", formatCoverageReport(filtered)].join("\n\n"));
+    sections.push(["## Case 2–4 — Attachments that exist but aren't (fully or correctly) indexed", formatCoverageReport(filtered)].join("\n\n"));
   }
 
   return sections.join("\n\n---\n\n");
@@ -1215,6 +1246,23 @@ async function loadDocument(attachmentKey, library_type, library_id, { source = 
             handle = r.handle;
             if (md5 && doc.blocks.length) writeAnalysis(md5, doc);
           }
+          // Text quality first: an undecodable text layer explains the layout
+          // warnings that may follow. Zotero's index is a second, independent
+          // extractor — if it is garbled too, the defect is in the PDF.
+          notes.push(...(doc.qualityNotes || []));
+          const tq = doc.textQuality;
+          if (tq && tq.unusablePages && tq.unusablePages.length) {
+            const idx = await resolveFullText(key, library_type, library_id).catch(() => null);
+            if (idx && idx.status === "content" && String(idx.content || "").trim()) {
+              const pl = textPlausibility(idx.content);
+              const share = (x) => `${Math.round(x * 1000) / 10}%`;
+              notes.push(
+                pl.fewLetters || pl.substituted
+                  ? `ℹ️ Zotero's index agrees: ${pl.fewLetters ? `only ${share(pl.letterShare)} of its non-space characters are letters` : `only ${share(pl.stopwordShare)} of its words are common function words`} — the defect is in the PDF, not in this analysis.`
+                  : `ℹ️ Zotero's index has readable text (${share(pl.letterShare)} letters, ${share(pl.stopwordShare)} function words) — it may come from OCR or another extractor; try source 'index' and check quotes against the page image.`
+              );
+            }
+          }
           const diag = doc.diagnostics || [];
           notes.push(...diag.slice(0, 3));
           if (diag.length > 3) notes.push(`⚠️ Layout check: ${diag.length - 3} more pages with the same warning (${diag.slice(3).map((d) => (d.match(/(\d+)\. page of the file/) || [])[1]).filter(Boolean).join(", ")}. page of the file).`);
@@ -1251,6 +1299,7 @@ async function loadDocument(attachmentKey, library_type, library_id, { source = 
   const r = await resolveFullText(key, library_type, library_id);
   if (r.status !== "content") throw new Error(formatFullTextResult(r, key));
   notes.push(indexingStatusLine(r));
+  notes.push(...plausibilityNotes(textPlausibility(r.content)));
   notes.push("ℹ️ Reading order is Zotero's index order; it can differ from the page layout (columns, footnotes, tables).");
   return { doc: buildIndexDocument(r.content), handle: null, library: r.library, notes };
 }
@@ -2282,8 +2331,9 @@ defineTool(
         .describe(
           "If true, also audits the searched scope for full-text-search blind spots not just among " +
             "the matched results: items with no attachment at all, attachments with no full-text index, " +
-            "and attachments only partially indexed. All three checked by default — see " +
-            "check_no_attachment / check_no_index / check_partial to turn any off explicitly. Default: false."
+            "attachments only partially indexed, and indexed attachments whose text is not the document's " +
+            "real text (implausible). All four checked by default — see check_no_attachment / " +
+            "check_no_index / check_partial / check_implausible to turn any off explicitly. Default: false."
         ),
       check_no_attachment: z
         .boolean()
@@ -2297,6 +2347,14 @@ defineTool(
         .boolean()
         .optional()
         .describe("Only relevant when check_library_coverage is true. Include attachments that are only partially indexed. Default: true."),
+      check_implausible: z
+        .boolean()
+        .optional()
+        .describe(
+          "Only relevant when check_library_coverage is true. Include indexed attachments whose text has few letters " +
+            "or almost no common function words — 'fully indexed' but garbled (fonts without Unicode mapping, wrong " +
+            "font encoding). Costs no extra requests. Default: true."
+        ),
       stop_at_first_partial: z
         .boolean()
         .optional()
@@ -2326,6 +2384,7 @@ defineTool(
     check_no_attachment,
     check_no_index,
     check_partial,
+    check_implausible,
     stop_at_first_partial,
     library_type,
     library_id,
@@ -2383,6 +2442,7 @@ defineTool(
         checkNoAttachment: check_no_attachment !== false,
         checkNoIndex: check_no_index !== false,
         checkPartial: check_partial !== false,
+        checkImplausible: check_implausible !== false,
         stopAtFirstPartial: stop_at_first_partial !== false,
       };
       const completeness = await auditLibraryCompleteness(library_type, library_id, opts);
@@ -2446,7 +2506,7 @@ defineTool(
       "'inferred' (content from the source, structure derived from the layout — e.g. a paragraph joined " +
       "across a column or page break, a heading found by its font, a table grid from aligned text, a " +
       "figure area from drawn lines; check with get_document_element's image), 'unidentified' (no " +
-      "interpretation possible, image only). Every block/element/hit carries 'page' — how to cite it: " +
+      "interpretation possible, image only — also text from a page whose fonts carry no Unicode mapping). Every block/element/hit carries 'page' — how to cite it: " +
       "'p. 12' / 'p. iv' / 'p. IV' / 'p. A-3' (one printed page; case matters), 'pp. 12–13' for a paragraph over a page " +
       "break (the link opens its first page; its 'parts' give each page's text with its own 'p.' page and link — cite " +
       "a quote from one part with that part's page), or 'pos. 3' (3rd page of the " +
@@ -2455,7 +2515,11 @@ defineTool(
       "are put back on it (J ́erˆome -> Jérôme), ligatures are split (ﬁ -> fi). Document-level messages " +
       "(partial index, missing file, …) are always in 'notes'. The layout analysis checks itself: a contradiction " +
       "(text in the PDF but no paragraph, running text read as a table or figure) is reported in 'notes' with the " +
-      "element responsible; if the file yields no paragraph although Zotero's index has text, the index is used.",
+      "element responsible; if the file yields no paragraph although Zotero's index has text, the index is used. " +
+      "The text itself is checked too: pages whose characters are mostly control codes (fonts without Unicode " +
+      "mapping, e.g. Type 3 bitmap fonts) are reported as having no usable text layer, a text with few letters or " +
+      "almost no common function words as garbled (wrong font encoding), and an OCR text layer as such — these are " +
+      "defects of the PDF, not of the analysis; read such pages from the page image.",
     inputSchema: {
       item_key: z
         .string()
@@ -2819,8 +2883,10 @@ defineTool(
     title: "Audit full-text search completeness",
     description:
       "Checks the given scope for full-text-search blind spots: items with no attachment at all, " +
-      "attachments with no full-text index, and attachments only partially indexed. All three " +
-      "checked by default — pass check_no_attachment / check_no_index / check_partial as false to " +
+      "attachments with no full-text index, attachments only partially indexed, and indexed " +
+      "attachments whose text is implausible (few letters or almost no common function words: " +
+      "'fully indexed' but not the document's real text). All four checked by default — pass " +
+      "check_no_attachment / check_no_index / check_partial / check_implausible as false to " +
       "turn any off explicitly. Independent of any search query — this is what catches a document " +
       "that would be silently missing from qmode='everything' search results, which no per-search " +
       "check can detect on its own. By default audits every accessible library; pass library_id to " +
@@ -2832,6 +2898,10 @@ defineTool(
       check_no_attachment: z.boolean().optional().describe("Include items with no attachment at all. Default: true."),
       check_no_index: z.boolean().optional().describe("Include attachments with no full-text index at all. Default: true."),
       check_partial: z.boolean().optional().describe("Include attachments that are only partially indexed. Default: true."),
+      check_implausible: z
+        .boolean()
+        .optional()
+        .describe("Include indexed attachments whose text is implausible (fonts without Unicode mapping, wrong font encoding). Costs no extra requests. Default: true."),
       stop_at_first_partial: z
         .boolean()
         .optional()
@@ -2843,11 +2913,12 @@ defineTool(
       ...libraryParams,
     },
   },
-  async ({ check_no_attachment, check_no_index, check_partial, stop_at_first_partial, library_type, library_id }) => {
+  async ({ check_no_attachment, check_no_index, check_partial, check_implausible, stop_at_first_partial, library_type, library_id }) => {
     const opts = {
       checkNoAttachment: check_no_attachment !== false,
       checkNoIndex: check_no_index !== false,
       checkPartial: check_partial !== false,
+      checkImplausible: check_implausible !== false,
       stopAtFirstPartial: stop_at_first_partial !== false,
     };
     const completeness = await auditLibraryCompleteness(library_type, library_id, opts);
