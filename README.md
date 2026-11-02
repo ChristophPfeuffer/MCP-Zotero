@@ -112,7 +112,12 @@ downloads the original file and analyses it, answering in JSON:
 - **Download:** `GET …/items/<attachment>/file`. Zotero redirects to its file
   storage; that request is made **without** the API key. Files are cached by MD5
   in `cache/` next to `index.js`; the MD5 is checked against Zotero's metadata.
-- **PDF (pdf.js):** text with positions and fonts → columns (gutter), reading
+- **PDF (pdf.js):** text with positions and fonts → columns (gutter: a free
+  vertical band in the middle third, found on line segments — pieces of a line
+  closer than 1 em are joined first, because some PDFs deliver every word
+  separately; at most 10 % of the segments may cross it, and both sides must
+  hold running text, i.e. at least five lines of ≥ 20 % page width carrying
+  most of the side's text, so tables and figure labels don't make columns), reading
   order (left column, then right; full-width rows like titles and wide tables
   in between), footnotes and running heads/page numbers kept out of the text
   flow, paragraphs, headings (by font size/weight/numbering), tables (rows of

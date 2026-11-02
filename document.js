@@ -103,10 +103,17 @@ function layoutPage(runs, pageW, pageH, { position = 0, singleColumn = false } =
   for (const r of rs) sizeChars.set(r.size, (sizeChars.get(r.size) || 0) + r.str.length);
   const bodySize = [...sizeChars.entries()].sort((a, b) => b[1] - a[1])[0][0];
 
-  // gutter: middle of the widest band in the middle third crossed by the fewest runs
+  // gutter: middle of the widest band in the middle third crossed by the
+  // fewest line segments. Measured on segments, not on pdf.js runs: some PDFs
+  // (dvips → Distiller) place every word or kerning piece separately, so one
+  // line arrives as ~11 runs with gaps between them. Counted in runs, those
+  // word gaps looked like a gutter (the threshold grew with the run count
+  // while the crossing count can grow by at most one per line) and whole
+  // single-column books were read as two columns.
+  const segs = lineSegments(rs);
   const scan = [];
   for (let x = pageW * 0.35; x <= pageW * 0.65; x += 1) {
-    scan.push({ x, crossing: rs.filter((r) => r.x < x - 1 && r.x + r.w > x + 1).length });
+    scan.push({ x, crossing: segs.filter((s) => s.x0 < x - 1 && s.x1 > x + 1).length });
   }
   const best = Math.min(...scan.map((s) => s.crossing));
   let gutter = null;
@@ -124,11 +131,29 @@ function layoutPage(runs, pageW, pageH, { position = 0, singleColumn = false } =
     }
     i = j + 1;
   }
-  const leftN = rs.filter((r) => r.x + r.w <= gutter).length;
-  const rightN = rs.filter((r) => r.x >= gutter).length;
+  const leftN = segs.filter((s) => s.x1 <= gutter).length;
+  const rightN = segs.filter((s) => s.x0 >= gutter).length;
   // singleColumn: a page whose text can't be decoded (see pageTextQuality) —
   // its runs are no reliable evidence for columns.
-  const twoColumns = !singleColumn && best <= rs.length * 0.05 && leftN > rs.length * 0.2 && rightN > rs.length * 0.2;
+  // Both sides must hold running text: most of their text width is in long
+  // lines, not in table cells, diagram labels or a figure next to the text
+  // (those leave a free band in the middle too). Weighted by width, so a few
+  // dozen short figure labels in one column don't outvote its text lines.
+  const textual = (side) => {
+    const total = side.reduce((n, s) => n + (s.x1 - s.x0), 0);
+    const long = side.filter((s) => s.x1 - s.x0 >= pageW * COLUMN_LINE_MIN).reduce((n, s) => n + (s.x1 - s.x0), 0);
+    const longLines = side.filter((s) => s.x1 - s.x0 >= pageW * COLUMN_LINE_MIN).length;
+    // and a column has a few lines at least: a short table of three rows or
+    // two captions side by side under figures are no columns
+    return total > 0 && long >= total * 0.5 && longLines >= COLUMN_MIN_LINES;
+  };
+  const twoColumns =
+    !singleColumn &&
+    best <= segs.length * GUTTER_CROSSING_MAX &&
+    leftN > segs.length * 0.2 &&
+    rightN > segs.length * 0.2 &&
+    textual(segs.filter((s) => s.x1 <= gutter)) &&
+    textual(segs.filter((s) => s.x0 >= gutter));
 
   for (const r of rs) {
     r.column = !twoColumns ? 1 : r.x < gutter && r.x + r.w > gutter ? 0 : r.x + r.w <= gutter ? 1 : 2;
@@ -213,6 +238,44 @@ function layoutPage(runs, pageW, pageH, { position = 0, singleColumn = false } =
   return { position, pageW, pageH, runs: rs, lines: ordered, footnotes, twoColumns, gutter: twoColumns ? gutter : null, bodySize, edges };
 }
 
+// Line segments for the gutter scan: runs on one baseline joined while the
+// gap between them stays below SEGMENT_GAP × font size — a word space (even a
+// stretched one in justified text) joins, a column gutter (usually 1.5–2.5 em)
+// doesn't. Returns [{x0, x1, y}].
+const SEGMENT_GAP = 1.0;
+// A line of a text column is at least this share of the page width (a column
+// of a two-column page is ~40 % wide; its lines are mostly full).
+const COLUMN_LINE_MIN = 0.2;
+// At most this share of a page's segments may cross the gutter (full-width
+// captions, figure labels). Measured on 99 cached PDFs: real two-column pages
+// ≤ 0.07, single-column pages ≥ 0.12.
+const GUTTER_CROSSING_MAX = 0.1;
+const COLUMN_MIN_LINES = 5;
+function lineSegments(rs) {
+  const lines = [];
+  for (const r of [...rs].sort((a, b) => b.y - a.y || a.x - b.x)) {
+    const tol = Math.max(1.5, r.size * 0.3);
+    const line = lines.find((l) => Math.abs(l.y - r.y) <= tol);
+    if (line) line.runs.push(r);
+    else lines.push({ y: r.y, runs: [r] });
+  }
+  const segs = [];
+  for (const l of lines) {
+    let cur = null;
+    for (const r of l.runs.sort((a, b) => a.x - b.x)) {
+      const x1 = r.x + Math.max(r.w, 0);
+      if (cur && r.x - cur.x1 <= SEGMENT_GAP * Math.max(r.size, cur.size)) {
+        cur.x1 = Math.max(cur.x1, x1);
+        cur.size = Math.max(cur.size, r.size);
+      } else {
+        cur = { x0: r.x, x1, y: l.y, size: r.size };
+        segs.push(cur);
+      }
+    }
+  }
+  return segs;
+}
+
 // In two-column pages a full-width table whose cells don't cross the gutter
 // would otherwise be split into the two columns. Rows of short, widely spaced
 // cells across both columns, three or more in a row, are taken as one
@@ -250,7 +313,7 @@ function markFullWidthRows(rs, pageW) {
 
 // Version of the layout/page-number analysis. Analysed documents are cached
 // on disk under this version: bump it whenever the analysis changes its result.
-const ANALYSIS_VERSION = 3;
+const ANALYSIS_VERSION = 4;
 
 // Edge lines: the running heads/feet of a page, found by their position
 // relative to the text — not only by a narrow margin band (an ACM preprint's
@@ -1725,6 +1788,7 @@ export {
   pageNumberValue,
   markEdgeLines,
   bareToken,
+  lineSegments,
   pageTextQuality,
   textPlausibility,
   plausibilityNotes,

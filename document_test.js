@@ -701,3 +701,67 @@ test("a stray undecodable block on an otherwise readable page is 'unidentified' 
   assert.equal(doc.qualityNotes.length, 1);
   assert.match(doc.qualityNotes[0], /^ℹ️ 1 block \(page 1 of the file\) consists mostly of undecodable characters/);
 });
+
+// --- column detection on fragmented runs (dvips → Distiller places every word separately) ---
+
+// one line split into word runs like pdf.js returns it for such PDFs: words
+// (and pieces at kerning points) as separate runs, the spaces left out
+function wordRuns(text, x, y, size = 10, charW = 5) {
+  const out = [];
+  let cx = x;
+  for (const w of text.split(" ")) {
+    // split long words at a "kerning point" like "someho" + "w"
+    const parts = w.length > 6 ? [w.slice(0, -1), w.slice(-1)] : [w];
+    for (const p of parts) {
+      out.push({ str: p, x: cx, y, w: p.length * charW, size, font: "Type3" });
+      cx += p.length * charW;
+    }
+    cx += charW * 0.7; // word space
+  }
+  return out;
+}
+
+test("lineSegments: word runs of one line join; a gap wider than 1 em (a gutter) splits", () => {
+  const segs = D.lineSegments([...wordRuns("Two chapters open this book", 60, 600), ...wordRuns("right column", 260, 600)]);
+  assert.equal(segs.length, 2);
+  assert.ok(segs[0].x1 < 200 && segs[1].x0 === 260);
+});
+
+test("layoutPage: a single-column page delivered word by word is not two-column (Bjørner book case)", () => {
+  const runs = [];
+  const text = ["Two chapters open this book. Their contents are somehow orthogonal, that", "is, the chapters are independent of one another.", "1. The Triptych Dogma:"];
+  for (let i = 0; i < 30; i++) {
+    // justified lines with word gaps at different places, short last lines and list items
+    const t = i % 6 === 5 ? text[1] : i % 9 === 8 ? text[2] : text[0].split(" ").slice(i % 3).concat(text[0].split(" ").slice(0, i % 3)).join(" ");
+    runs.push(...wordRuns(t, 60 + (i % 9 === 8 ? 10 : 0), 640 - i * 13));
+  }
+  const p = D.layoutPage(runs, 440, 666);
+  assert.equal(p.twoColumns, false);
+  assert.ok(p.lines.every((l) => l.column === 1));
+});
+
+test("layoutPage: a real two-column page delivered word by word is still two-column", () => {
+  const runs = [];
+  for (let i = 0; i < 40; i++) {
+    runs.push(...wordRuns("left column text goes on here", 50, 700 - i * 12, 9, 4.5));
+    runs.push(...wordRuns("right column text continues here", 320, 700 - i * 12, 9, 4.5));
+  }
+  const p = D.layoutPage(runs, 600, 800);
+  assert.equal(p.twoColumns, true);
+  assert.ok(p.gutter > 200 && p.gutter < 320, String(p.gutter));
+});
+
+test("layoutPage: a table page with a free band in the middle is not two-column; a two-column page with figure labels in one column still is", () => {
+  const table = [];
+  for (let i = 0; i < 30; i++) {
+    table.push({ str: `Key ${i}`, x: 60, y: 700 - i * 14, w: 40, size: 9, font: "Times" });
+    table.push({ str: `value ${i}`, x: 150, y: 700 - i * 14, w: 45, size: 9, font: "Times" });
+    table.push({ str: `note ${i}`, x: 380, y: 700 - i * 14, w: 40, size: 9, font: "Times" });
+  }
+  assert.equal(D.layoutPage(table, 600, 800).twoColumns, false);
+  const runs = [];
+  for (let i = 0; i < 40; i++) runs.push({ str: "left column text line that runs across the whole column", x: 50, y: 700 - i * 12, w: 240, size: 9, font: "Times" });
+  for (let i = 0; i < 20; i++) runs.push({ str: "right column text line running the full width here", x: 320, y: 700 - i * 12, w: 240, size: 9, font: "Times" });
+  for (let i = 0; i < 25; i++) runs.push({ str: `lbl${i}`, x: 330 + (i % 5) * 45, y: 440 - Math.floor(i / 5) * 20, w: 18, size: 7, font: "Helvetica" });
+  assert.equal(D.layoutPage(runs, 600, 800).twoColumns, true);
+});
