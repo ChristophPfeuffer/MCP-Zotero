@@ -6,7 +6,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -486,4 +486,38 @@ test("real pdf.js: a sentence running over a page break is one paragraph cited a
   assert.equal(pageRangeRef(doc, joined.position, joined.endPosition), "pp.\u00a040–41");
   assert.deepEqual(joined.parts.map((p) => [p.text, pageRangeRef(doc, p.position)]), [["This sentence starts on one page and", "p.\u00a040"], ["continues on the next one.", "p.\u00a041"]]);
   await E.closePdf(r.handle);
+});
+
+test("real pdf.js: the analysed document is kept on disk as <md5>.v<N>.json and used after a restart; the PDF can still be rendered", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+  const { ANALYSIS_VERSION } = await import("./document.js");
+  const pdf = makePagedPdf(["1", "2", "3"]);
+  const md5 = createHash("md5").update(pdf).digest("hex");
+  const dir = mkdtempSync(join(tmpdir(), "zcache-"));
+  const env = { ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false", ZOTERO_MCP_CACHE: dir };
+  globalThis.fetch = async (url) => {
+    const u = new URL(url);
+    if (u.pathname === "/groups/9/items/ATT1") return res(attachment({ md5 }));
+    if (u.pathname === "/groups/9/items/ATT1/file") return res(pdf);
+    throw new Error(`unexpected ${url}`);
+  };
+  const first = await freshImport(env);
+  const a = await first.loadDocument("ATT1", "group", "9");
+  assert.deepEqual(a.doc.pageLabels, ["1", "2", "3"]);
+  const file = join(dir, `${md5}.v${ANALYSIS_VERSION}.json`);
+  assert.ok(existsSync(file), "analysis written next to the PDF");
+  assert.equal(readFileSync(file, "utf8"), JSON.stringify(a.doc), "the whole document, unchanged");
+  await E.closePdf(a.handle);
+  // mark the stored analysis: a new process must take it from disk, not parse again
+  writeFileSync(file, JSON.stringify({ ...a.doc, pageLabels: ["x", "y", "z"] }));
+  const second = await freshImport(env);
+  const b = await second.loadDocument("ATT1", "group", "9");
+  assert.deepEqual(b.doc.pageLabels, ["x", "y", "z"]);
+  assert.ok(b.handle && typeof b.handle.getPage === "function", "the PDF is opened for rendering");
+  await E.closePdf(b.handle);
+  // a broken analysis file is ignored: the file is analysed again
+  writeFileSync(file, "{ broken");
+  const third = await freshImport(env);
+  const c = await third.loadDocument("ATT1", "group", "9");
+  assert.deepEqual(c.doc.pageLabels, ["1", "2", "3"]);
+  await E.closePdf(c.handle);
 });

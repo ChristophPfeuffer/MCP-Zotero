@@ -246,27 +246,140 @@ function markFullWidthRows(rs, pageW) {
   }
 }
 
+// Version of the layout/page-number analysis. Analysed documents are cached
+// on disk under this version: bump it whenever the analysis changes its result.
+const ANALYSIS_VERSION = 2;
+
+// Edge lines: the running heads/feet of a page, found by their position
+// relative to the text — not only by a narrow margin band (an ACM preprint's
+// running head sits at 0.907 of the page height). From the top (and from
+// the bottom) at most EDGE_MAX_LINES outermost lines qualify, and only if the
+// first break after them — a gap clearly wider than the page's normal line
+// spacing, or a change of font size — comes within those lines. They must lie
+// in the outer EDGE_ZONE of the page height (a loose guard: the last line of
+// a half-empty page is no running foot). Sets l.edge = "top" | "bottom" and
+// l.edgeRank (1 = outermost).
+const EDGE_MAX_LINES = 2;
+const EDGE_GAP = 1.5; // × normal line spacing
+const EDGE_ZONE = 0.25; // share of the page height at the top and at the bottom
+// Lines in the outermost EDGE_BAND of the page are edge lines in any case
+// (as before the relative rule): watermarks and multi-line feet such as
+// "Licensed to … / Order … / Single user licence …" sit there.
+const EDGE_BAND = 0.08;
+// A line that is only a page number may sit a little further in (chapter
+// openings): LONE_NUMBER_BAND.
+const LONE_NUMBER_BAND = 0.1;
+function markEdgeLines(p) {
+  const all = [...(p.lines || []), ...(p.footnotes || [])].filter((l) => typeof l.y === "number");
+  for (const l of all) {
+    delete l.edge;
+    delete l.edgeRank;
+    delete l.edgeBand;
+  }
+  const sorted = [...all].sort((a, b) => b.y - a.y);
+  // normal line spacing: most frequent baseline step between neighbouring
+  // lines of the same column (steps over 3 font sizes are paragraph or
+  // figure gaps, not line spacing)
+  const steps = [];
+  for (const col of new Set(sorted.map((l) => l.column))) {
+    const ls = sorted.filter((l) => l.column === col);
+    for (let i = 1; i < ls.length; i++) {
+      const d = ls[i - 1].y - ls[i].y;
+      const size = ls[i].size || p.bodySize || 10;
+      if (d > size * 0.5 && d <= size * 3) steps.push(Math.round(d * 2) / 2);
+    }
+  }
+  const spacing = steps.length ? mode(steps) : (p.bodySize || 10) * 1.2;
+  const brk = (a, b) => !b || Math.abs(a.y - b.y) > spacing * EDGE_GAP || Boolean(a.size && b.size && Math.abs(a.size - b.size) >= 0.5);
+  const inZone = (l, side) => !p.pageH || (side === "top" ? l.y >= p.pageH * (1 - EDGE_ZONE) : l.y <= p.pageH * EDGE_ZONE);
+  const mark = (seq, side) => {
+    for (let k = 0; k < EDGE_MAX_LINES && k < seq.length; k++) {
+      if (!inZone(seq[k], side)) return;
+      if (brk(seq[k], seq[k + 1])) {
+        for (let i = 0; i <= k; i++) {
+          if (seq[i].edge) continue; // already a top edge line
+          seq[i].edge = side;
+          seq[i].edgeRank = i + 1;
+        }
+        return;
+      }
+    }
+  };
+  mark(sorted, "top");
+  mark([...sorted].reverse(), "bottom");
+  // Edge lines are set apart from a body. If they took every line (a page
+  // with one body line and a page number), only the side whose outermost line
+  // is nearer its page edge keeps them. A page with a single line: that line
+  // is an edge line (of the nearer side) only if it is short — a page number
+  // on an otherwise empty page, not a line of running text.
+  if (sorted.length && sorted.every((l) => l.edge)) {
+    const top = sorted[0];
+    const bottom = sorted[sorted.length - 1];
+    const keep = !p.pageH || p.pageH - top.y <= bottom.y ? "top" : "bottom";
+    for (const l of sorted) {
+      delete l.edge;
+      delete l.edgeRank;
+    }
+    if (sorted.length === 1) {
+      if (top.text.trim().split(/\s+/).length <= 3) {
+        top.edge = keep;
+        top.edgeRank = 1;
+      }
+    } else {
+      mark(keep === "top" ? sorted : [...sorted].reverse(), keep);
+    }
+  }
+  if (p.pageH) {
+    for (const [i, l] of sorted.entries()) {
+      const top = l.y > p.pageH * (1 - EDGE_BAND);
+      if (!top && !(l.y < p.pageH * EDGE_BAND)) continue;
+      l.edgeBand = true;
+      if (l.edge) continue;
+      l.edge = top ? "top" : "bottom";
+      l.edgeRank = top ? i + 1 : sorted.length - i;
+    }
+  }
+}
+
+// A token without the punctuation around it: ":2", "[12]", "12." and "–12–"
+// become the bare number; inner characters stay ("A-3", "1.05.06"). Only
+// punctuation, symbols and spaces are dropped: control characters from a font
+// without a Unicode map ("\u00151") stay, so such garbage is no number.
+const bareToken = (t) => String(t).replace(/^[\p{P}\p{S}\s]+|[\p{P}\p{S}\s]+$/gu, "");
+
 // Lines that repeat at the top/bottom of most pages (running heads, page
-// numbers) — "furniture", not content.
+// numbers) — "furniture", not content. Repetition counts among edge lines
+// (markEdgeLines) only. A line that is only a page number (within the edge
+// lines or LONE_NUMBER_BAND) is furniture if it is the page's printed number,
+// or — where no number series covers that page — if it lies in that band or
+// is the outermost line; a lone number that disagrees with the series (a code
+// line number, a footnote mark, a figure label) stays text.
 function markFurniture(pages) {
+  for (const p of pages) markEdgeLines(p);
   const key = (l) => l.text.replace(/\d+/g, "#").toLowerCase();
   const counts = new Map();
   for (const p of pages) {
     const seen = new Set();
-    for (const l of [...p.lines, ...p.footnotes]) {
-      if (l.y > p.pageH * 0.92 || l.y < p.pageH * 0.08) seen.add(key(l));
-    }
+    for (const l of [...p.lines, ...p.footnotes]) if (l.edge) seen.add(key(l));
     for (const k of seen) counts.set(k, (counts.get(k) || 0) + 1);
   }
   // Running heads alternate between left and right pages, so one of them is
   // on (just under) half of the pages — 40% is enough at the page edge.
   const min = Math.max(2, Math.ceil(pages.length * 0.4));
   for (const p of pages) {
+    for (const l of [...p.lines, ...p.footnotes]) if (l.edge && pages.length >= 3 && counts.get(key(l)) >= min) l.furniture = true;
+  }
+  // lone page numbers, checked against the printed numbering
+  const labels = printedPageLabels(pages);
+  for (const p of pages) {
+    const label = labels ? labels[p.position] : null;
     for (const l of [...p.lines, ...p.footnotes]) {
-      const edge = l.y > p.pageH * 0.92 || l.y < p.pageH * 0.08;
-      // a lone page number may sit a little further in (chapter openings)
-      const nearEdge = l.y > p.pageH * 0.9 || l.y < p.pageH * 0.1;
-      if ((edge && pages.length >= 3 && counts.get(key(l)) >= min) || (nearEdge && pageNumberKind(l.text) !== null)) l.furniture = true;
+      if (l.furniture) continue;
+      const nearEdge = p.pageH && (l.y > p.pageH * (1 - LONE_NUMBER_BAND) || l.y < p.pageH * LONE_NUMBER_BAND);
+      if (!l.edge && !nearEdge) continue;
+      const lone = bareToken(l.text);
+      const loneNumber = !/\s/.test(lone) && pageNumberKind(lone) !== null;
+      if (loneNumber && (label ? lone === label : nearEdge || l.edgeRank === 1)) l.furniture = true;
     }
   }
 }
@@ -791,8 +904,13 @@ function pageNumberText(v, kind) {
   return `${kind.slice(4)}${v}`;
 }
 
+// Minimum pages per section. Arabic numbers need 3 (with symbols stripped
+// and edge lines found by position, stray numbers are more frequent); roman
+// and prefixed numbering (front matter "ii, iii", appendix "B-1, B-2") is
+// rarely accidental and keeps 2. Documents of up to SHORT_DOC pages: 2.
 const SERIES_MIN_DEFAULT = 2;
-const SERIES_MIN = { arabic: 2, roman: 2, ROMAN: 2 };
+const SERIES_MIN = { arabic: 3, roman: 2, ROMAN: 2 };
+const SHORT_DOC = 4;
 const SERIES_GAP = 5; // pages without a detected number allowed inside one section
 const SERIES_FILL = 2; // pages a section may fill beyond its own (blind folios: chapter openings, an article's first page)
 
@@ -809,30 +927,56 @@ const RUNNING_HEAD_MAX_TOKENS = 12;
 
 function printedPageLabels(pages) {
   const byKey = new Map(); // "kind|offset" -> positions
-  const own = new Map(); // position -> {kind: Set(values)}
-  const edgeLines = (p) => [...p.lines, ...p.footnotes].filter((l) => l.furniture || (p.pageH && (l.y > p.pageH * 0.92 || l.y < p.pageH * 0.08)));
+  const own = new Map(); // position -> {kind: Set(values)}: every number of the page's strong heads/feet
+  const ownEnds = new Map(); // the same, only first/last tokens and "Page N"
+  // running heads/feet: edge lines (markEdgeLines) and lines already marked
+  // as furniture
+  const edgeLines = (p) => [...p.lines, ...p.footnotes].filter((l) => l.furniture || l.edge);
+  // strong running heads/feet: repeated on many pages (furniture) or in the
+  // outermost band of the page. Only their numbers are a page's own numbers
+  // (a section skips a page whose own numbers of its kind all disagree) and
+  // only their tokens make a token constant; a line set apart by a gap alone
+  // (a table-of-contents entry at the top of a page, a title block) only
+  // votes for a series. Filling backwards (an article's first page, a
+  // chapter opening) looks at first/last tokens only: "Softw Syst Model
+  // (2006) 5:369–385" on an article's first page doesn't block it. Filling
+  // forwards keeps every number as a veto ("Price based on 22 pages" on the
+  // unnumbered back page of a standard).
+  const strong = (l) => Boolean(l.furniture || l.edgeBand);
+  // tokens without surrounding punctuation (":2", "[12]", "12.", "–12–")
+  const tokens = (l) => l.text.trim().split(/\s+/).map(bareToken).filter(Boolean);
   // every token of a page's running heads/feet: a token that recurs on the
   // neighbouring page is constant text ("Part 1"), not a page number
-  const edgeToks = new Map(pages.map((p) => [p.position, new Set(edgeLines(p).flatMap((l) => l.text.trim().split(/\s+/)))]));
+  const edgeToks = new Map(pages.map((p) => [p.position, new Set(edgeLines(p).filter(strong).flatMap(tokens))]));
   const constant = (pos, t) => [pos - 1, pos + 1].some((q) => edgeToks.get(q)?.has(t));
   for (const p of pages) {
     for (const l of edgeLines(p)) {
-      const toks = l.text.trim().split(/\s+/);
-      // "Page 3 of 12" (also "Page 3") anywhere in a running head/foot
-      const pg = l.text.match(/\bpage\s+(\d{1,5})(?:\s+of\s+\d{1,5})?\b/i);
+      const toks = tokens(l);
+      if (!toks.length) continue;
+      // "Page 3 of 12" (also "Page 3") or "3 / 12" anywhere in a running
+      // head/foot; never constant text, even where the number equals the
+      // total named on the neighbouring page ("12 / 12" after "11 / 12")
+      const pg = l.text.match(/\bpage\s+(\d{1,5})(?:\s+of\s+\d{1,5})?\b/i) || l.text.match(/(?:^|\s)(\d{1,5})\s*\/\s*\d{1,5}(?=\s|$)/);
       // a short running head/foot may carry the number between other text
       // ("1.05.06  19  OPC 10000-2: Security Model"): every token is a
-      // candidate; only numbers that advance with the page form a series
+      // candidate; only numbers that advance with the page form a series.
+      // A token that recurs on a neighbouring page (a year "2018." at the end
+      // of a journal foot) is constant text wherever it stands.
       const mid = toks.length <= RUNNING_HEAD_MAX_TOKENS ? toks.slice(1, -1).filter((t) => !constant(p.position, t)) : [];
-      for (const t of new Set([toks[0], toks[toks.length - 1], ...mid, ...(pg ? [pg[1]] : [])])) {
+      const ends = [toks[0], toks[toks.length - 1]].filter((t) => !constant(p.position, t));
+      const atEnd = new Set([...ends, ...(pg ? [pg[1]] : [])]);
+      for (const t of new Set([...ends, ...mid, ...(pg ? [pg[1]] : [])])) {
         const kind = pageNumberKind(t);
         if (!kind) continue;
         const v = pageNumberValue(t, kind);
         const k = `${kind}|${v - p.position}`;
         if (!byKey.has(k)) byKey.set(k, new Set());
         byKey.get(k).add(p.position);
-        if (!own.has(p.position)) own.set(p.position, {});
-        (own.get(p.position)[kind] ||= new Set()).add(v);
+        if (!strong(l)) continue;
+        for (const m of atEnd.has(t) ? [own, ownEnds] : [own]) {
+          if (!m.has(p.position)) m.set(p.position, {});
+          (m.get(p.position)[kind] ||= new Set()).add(v);
+        }
       }
     }
   }
@@ -842,7 +986,7 @@ function printedPageLabels(pages) {
     const ps = [...set].sort((x, y) => x - y);
     let run = [ps[0]];
     const flush = () => {
-      if (run.length >= (SERIES_MIN[kind] ?? SERIES_MIN_DEFAULT)) candidates.push({ kind, offset: Number(off), from: run[0], to: run[run.length - 1], size: run.length });
+      if (run.length >= (pages.length <= SHORT_DOC ? 2 : SERIES_MIN[kind] ?? SERIES_MIN_DEFAULT)) candidates.push({ kind, offset: Number(off), from: run[0], to: run[run.length - 1], size: run.length });
     };
     for (const p of ps.slice(1)) {
       if (p - run[run.length - 1] <= SERIES_GAP + 1) run.push(p);
@@ -861,14 +1005,14 @@ function printedPageLabels(pages) {
   kept.sort((x, y) => x.from - y.from);
   const n = pages.length;
   const owner = new Array(n).fill(null);
-  const fits = (s, pos) => {
+  const fits = (s, pos, own_ = own) => {
     const v = s.offset + pos;
-    const o = own.get(pos) && own.get(pos)[s.kind];
+    const o = own_.get(pos) && own_.get(pos)[s.kind];
     return v >= 1 && (!o || o.has(v));
   };
   for (const s of kept) for (let pos = s.from; pos <= s.to; pos++) if (fits(s, pos)) owner[pos] = s;
   // fill: first each section backwards, then forwards
-  for (const s of kept) for (let pos = s.from - 1, k = 0; k < SERIES_FILL && pos >= 0 && owner[pos] === null && fits(s, pos); pos--, k++) owner[pos] = s;
+  for (const s of kept) for (let pos = s.from - 1, k = 0; k < SERIES_FILL && pos >= 0 && owner[pos] === null && fits(s, pos, ownEnds); pos--, k++) owner[pos] = s;
   for (const s of kept) for (let pos = s.to + 1, k = 0; k < SERIES_FILL && pos < n && owner[pos] === null && fits(s, pos); pos++, k++) owner[pos] = s;
   return owner.map((s, pos) => (s ? pageNumberText(s.offset + pos, s.kind) : null));
 }
@@ -1356,6 +1500,9 @@ export {
   choosePageLabels,
   pageNumberKind,
   pageNumberValue,
+  markEdgeLines,
+  bareToken,
+  ANALYSIS_VERSION,
   toRoman,
   pageRef,
   pageRangeRef,

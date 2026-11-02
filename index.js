@@ -20,12 +20,12 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
-import { buildPdfDocument, buildHtmlDocument, buildIndexDocument, search as searchDocument, outline as outlineDocument, locateChapter, restrictDocument, pageNumberKind, pageNumberValue as pageNumberValueOf, pageRef, pageRangeRef, resolvePages, restrictToPositions, blockJson } from "./document.js";
-import { readPdf, renderRegion, snapshotHtml, parseHtml, isZip, closePdf } from "./pdf-engine.js";
+import { buildPdfDocument, buildHtmlDocument, buildIndexDocument, search as searchDocument, outline as outlineDocument, locateChapter, restrictDocument, pageNumberKind, pageNumberValue as pageNumberValueOf, pageRef, pageRangeRef, resolvePages, restrictToPositions, blockJson, ANALYSIS_VERSION } from "./document.js";
+import { readPdf, openPdfDocument, renderRegion, snapshotHtml, parseHtml, isZip, closePdf } from "./pdf-engine.js";
 
 const API_KEY = process.env.ZOTERO_API_KEY || "";
 const USE_LOCAL = (process.env.ZOTERO_LOCAL || "false").toLowerCase() === "true";
@@ -1088,6 +1088,38 @@ function rememberParsed(key, entry) {
   }
 }
 
+// Analysed PDFs are also kept on disk (CACHE_DIR/<md5>.v<ANALYSIS_VERSION>.json),
+// so a file is analysed once, not again after every restart; a new analysis
+// version starts afresh. Only for files whose bytes match Zotero's MD5. The
+// file is written under a temporary name and then renamed, so a reader never
+// sees half a file; any failure just means no disk cache.
+const analysisFile = (md5) => join(CACHE_DIR, `${md5}.v${ANALYSIS_VERSION}.json`);
+function readAnalysis(md5) {
+  try {
+    const f = analysisFile(md5);
+    if (!existsSync(f)) return null;
+    const doc = JSON.parse(readFileSync(f, "utf8"));
+    return doc && Array.isArray(doc.blocks) ? doc : null;
+  } catch {
+    return null;
+  }
+}
+function writeAnalysis(md5, doc) {
+  const f = analysisFile(md5);
+  const tmp = `${f}.${process.pid}.tmp`;
+  try {
+    mkdirSync(CACHE_DIR, { recursive: true });
+    writeFileSync(tmp, JSON.stringify(doc));
+    renameSync(tmp, f);
+  } catch {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // nothing to clean up
+    }
+  }
+}
+
 const firstLine = (e) => String((e && e.message) || e).split("\n")[0];
 
 async function fetchAttachmentFile(attachmentKey, library_type, library_id) {
@@ -1172,9 +1204,17 @@ async function loadDocument(attachmentKey, library_type, library_id, { source = 
         let handle = null;
         const isPdf = d.contentType === "application/pdf" || file.bytes.subarray(0, 5).toString("latin1") === "%PDF-";
         if (isPdf) {
-          const r = await readPdf(file.bytes);
-          doc = buildPdfDocument(r.pages, { tagged: r.tagged, pageLabels: r.pageLabels });
-          handle = r.handle;
+          const md5 = d.md5 && createHash("md5").update(file.bytes).digest("hex") === d.md5 ? d.md5 : null;
+          const stored = md5 ? readAnalysis(md5) : null;
+          if (stored) {
+            doc = stored;
+            handle = await openPdfDocument(file.bytes);
+          } else {
+            const r = await readPdf(file.bytes);
+            doc = buildPdfDocument(r.pages, { tagged: r.tagged, pageLabels: r.pageLabels });
+            handle = r.handle;
+            if (md5 && doc.blocks.length) writeAnalysis(md5, doc);
+          }
           const diag = doc.diagnostics || [];
           notes.push(...diag.slice(0, 3));
           if (diag.length > 3) notes.push(`⚠️ Layout check: ${diag.length - 3} more pages with the same warning (${diag.slice(3).map((d) => (d.match(/(\d+)\. page of the file/) || [])[1]).filter(Boolean).join(", ")}. page of the file).`);

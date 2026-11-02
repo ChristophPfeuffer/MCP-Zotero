@@ -500,3 +500,84 @@ test("printedPageLabels: a number between other text in a running head is the pa
   const front = roman.map((r, position) => ({ position, lines: [{ furniture: true, text: `Systems Modeling Language v2.0, Part 1 ${r}` }], footnotes: [] }));
   assert.deepEqual(D.printedPageLabels(front), roman);
 });
+
+// ---------------------------------------------------------------------------
+// Page numbers with symbols, running heads found by position (not a band)
+// ---------------------------------------------------------------------------
+
+test("bareToken: punctuation around a number is dropped, inner characters stay", () => {
+  for (const [s, want] of [[":2", "2"], ["[12]", "12"], ["12.", "12"], ["–12–", "12"], ["(xiv)", "xiv"], ["A-3", "A-3"], ["1.05.06", "1.05.06"], ["—", ""], ["\u00151", "\u00151"]]) assert.equal(D.bareToken(s), want, s);
+});
+
+test("printedPageLabels: numbers with symbols attached (':2', '[12]', '12.', '–12–') are page numbers", () => {
+  const acm = furniturePages([null, ":2 C. Gomes et al.", "Co-simulation: a Survey :3", ":4 C. Gomes et al.", "Co-simulation: a Survey :5"]);
+  assert.deepEqual(D.printedPageLabels(acm), ["1", "2", "3", "4", "5"]);
+  for (const f of [(n) => `[${n}]`, (n) => `${n}.`, (n) => `–${n}–`, (n) => `– ${n} –`]) {
+    assert.deepEqual(D.printedPageLabels(furniturePages([10, 11, 12, 13].map(f))), ["10", "11", "12", "13"], f(10));
+  }
+});
+
+test("printedPageLabels: an article's first page is filled despite a number inside its head; a back page with another number isn't", () => {
+  const kuehne = furniturePages(["Softw Syst Model (2006) 5:369–385", "370 T. Kühne", "Matters of (meta-) modeling 371", "372 T. Kühne", "Matters of (meta-) modeling 373"]);
+  assert.deepEqual(D.printedPageLabels(kuehne), ["369", "370", "371", "372", "373"]);
+  const iso = furniturePages(["21", "22", "23", "24", "Price based on 22 pages"]);
+  assert.deepEqual(D.printedPageLabels(iso), ["21", "22", "23", "24", null]);
+});
+
+test("printedPageLabels: 'N / M' in a running foot is the page number, also on the last page where N equals the total", () => {
+  const pages = furniturePages(["1 / 6 Volume 42 (2011)", "Proc. MPM 2010 2 / 6", "3 / 6 Volume 42 (2011)", "Proc. MPM 2010 4 / 6", "5 / 6 Volume 42 (2011)", "Proc. MPM 2010 6 / 6"]);
+  assert.deepEqual(D.printedPageLabels(pages), ["1", "2", "3", "4", "5", "6"]);
+});
+
+test("printedPageLabels: an arabic series needs 3 pages, except in documents of up to 4 pages", () => {
+  assert.deepEqual(D.printedPageLabels(furniturePages(["7", "8", null])), ["7", "8", "9"], "short document: 2 pages suffice");
+  assert.equal(D.printedPageLabels(furniturePages([null, "7", "8", null, null, null])), null, "6 pages: 2 numbers are too few");
+  assert.deepEqual(D.printedPageLabels(furniturePages([null, "ii", "iii", "1", "2", "3"])), ["i", "ii", "iii", "1", "2", "3"], "roman front matter keeps 2");
+});
+
+// ACM preprint page (720 high): the running head ":N C. Gomes et al." /
+// "Co-simulation: a Survey :N" sits at y = 653 (0.907 of the page), outside a
+// 92% band; the foot names the journal but has no page number.
+function acmPage(position) {
+  const n = position + 1;
+  const runs = [];
+  if (position === 0) runs.push(run("Co-simulation: a Survey", 60, 626, 200, 14.3));
+  else runs.push(run(n % 2 ? `Co-simulation: a Survey :${n}` : `:${n} C. Gomes et al.`, 60, 653, 300, 10));
+  for (let i = 0; i < 40; i++) runs.push(run(`body line ${i} of page ${n} with ordinary words`, 60, 600 - i * 12, 300, 10));
+  runs.push(run("ACM Computing Surveys, Vol. 1, No. 1, Article . Publication date: January 2018.", 60, 40, 330, 8));
+  return { position, pageW: 504, pageH: 720, runs, graphics: [] };
+}
+
+test("ACM running heads at 0.907 of the page height give 'p. N'; the unnumbered first page is filled in; heads leave the text", () => {
+  const doc = D.buildPdfDocument(Array.from({ length: 10 }, (_, i) => acmPage(i)));
+  assert.deepEqual(doc.pageLabels, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
+  assert.equal(doc.pageLabelSource, "layout");
+  const text = doc.blocks.map((b) => b.text).join("\n");
+  assert.ok(!/Gomes et al|:3\b/.test(text), "running heads are furniture");
+  assert.ok(!/ACM Computing Surveys/.test(text), "running feet are furniture");
+});
+
+test("markEdgeLines: only outermost lines set apart by a gap or a size change; not the last line of a half-empty page", () => {
+  const p = D.layoutPage(acmPage(1).runs, 504, 720, { position: 1 });
+  D.markEdgeLines(p);
+  const all = [...p.lines, ...p.footnotes];
+  assert.deepEqual(all.filter((l) => l.edge).map((l) => l.text), [":2 C. Gomes et al.", "ACM Computing Surveys, Vol. 1, No. 1, Article . Publication date: January 2018."]);
+  const short = D.layoutPage([run("Heading of a short last page", 60, 650, 200, 12), ...[0, 1, 2].map((i) => run(`last body line ${i}`, 60, 620 - i * 12, 200, 10))], 504, 720);
+  D.markEdgeLines(short);
+  assert.ok(!short.lines.some((l) => l.edge === "bottom"), "y = 0.83 of the page is no running foot");
+});
+
+test("a lone number that disagrees with the page's printed number stays text (equation number); the page number is furniture", () => {
+  const pages = [0, 1, 2, 3].map((position) => {
+    const runs = [];
+    if (position === 2) runs.push(run("(7)", 450, 690, 20, 10));
+    for (let i = 0; i < 30; i++) runs.push(run(`text line ${i} on page ${position} of the paper`, 60, 640 - i * 12, 300, 10));
+    runs.push(run(String(position + 41), 250, 30, 12, 9));
+    return { position, pageW: 504, pageH: 720, runs, graphics: [] };
+  });
+  const doc = D.buildPdfDocument(pages);
+  assert.deepEqual(doc.pageLabels, ["41", "42", "43", "44"]);
+  const text = doc.blocks.map((b) => b.text).join("\n");
+  assert.ok(/\(7\)/.test(text), "equation number kept");
+  assert.ok(!/\b4[1-4]\b/.test(text), "page numbers dropped");
+});

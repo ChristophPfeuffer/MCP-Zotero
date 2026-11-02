@@ -138,6 +138,12 @@ async function openPdf(bytes) {
   return { pdfjs, doc };
 }
 
+// Opens a PDF for rendering only (no page is read): used when the analysed
+// document comes from the disk cache. Free it with closePdf.
+async function openPdfDocument(bytes) {
+  return (await openPdf(bytes)).doc;
+}
+
 // Raw pages for document.js: text runs with position, size and font name,
 // plus images and drawings.
 async function readPdf(bytes) {
@@ -289,4 +295,4 @@ async function parseHtml(html) {
   return parse5.parse(html);
 }
 
-export { closePdf, graphicsFromOperators, mergeBoxes, readPdf, renderRegion, unzip, isZip, snapshotHtml, parseHtml, loadPdfjs };
+export { closePdf, graphicsFromOperators, mergeBoxes, openPdfDocument, readPdf, renderRegion, unzip, isZip, snapshotHtml, parseHtml, loadPdfjs };
