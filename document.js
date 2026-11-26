@@ -11,8 +11,9 @@
 //                 (text as written, HTML headings/tables, embedded raster images)
 //   inferred      content from the source, structure derived from the layout
 //                 (paragraph joined across a column/page break, headings found by
-//                 font, table grid from aligned text, drawing area from lines)
-//                 — check against the evidence image
+//                 font, table grid from aligned text, drawing area from lines),
+//                 or characters derived (text decoded from glyph ids, see
+//                 decodeShiftedFonts) — check against the evidence image
 //   unidentified  something non-textual with no interpretation (e.g. a page
 //                 without a text layer)
 //
@@ -193,6 +194,7 @@ function layoutPage(runs, pageW, pageH, { position = 0, singleColumn = false } =
       prevEnd = r.x + r.w;
     }
     l.text = text.replace(/\s+/g, " ").trim();
+    l.decoded = l.runs.some((r) => r.decoded); // text decoded from glyph ids (decodeShiftedFonts)
     l.x0 = Math.min(...l.runs.map((r) => r.x));
     l.x1 = Math.max(...l.runs.map((r) => r.x + r.w));
     l.size = mode(l.runs.map((r) => r.size));
@@ -313,7 +315,7 @@ function markFullWidthRows(rs, pageW) {
 
 // Version of the layout/page-number analysis. Analysed documents are cached
 // on disk under this version: bump it whenever the analysis changes its result.
-const ANALYSIS_VERSION = 4;
+const ANALYSIS_VERSION = 5;
 
 // Edge lines: the running heads/feet of a page, found by their position
 // relative to the text — not only by a narrow margin band (an ACM preprint's
@@ -695,8 +697,9 @@ function blocksFromPages(pages) {
         // a heading wrapped over two lines
         if (last && last.kind === "heading" && prev && prev.position === line.position && prev.bottom - line.top < line.size * 0.6 && !prev.inElement) {
           last.text = normalizeText(`${last.text} ${line.text}`);
+          if (line.decoded) last._decoded = true;
         } else {
-          blocks.push({ kind: "heading", level: headingLevel(line, page.bodySize), text: normalizeText(line.text), position: page.position, status: "inferred", _strong: headingCue.strong });
+          blocks.push({ kind: "heading", level: headingLevel(line, page.bodySize), text: normalizeText(line.text), position: page.position, status: "inferred", _strong: headingCue.strong, _decoded: line.decoded });
         }
         prev = line;
         continue;
@@ -713,6 +716,7 @@ function blocksFromPages(pages) {
         if (cur && !sameFlow && !TERMINAL.test(cur.lines[cur.lines.length - 1]) && /^\p{Ll}/u.test(line.text) && Math.abs(line.size - prev.size) <= 0.6) {
           if (line.position !== (cur.endPosition ?? cur.position)) (cur.breaks ||= []).push({ at: cur.lines.length, position: line.position });
           cur.lines.push(line.text);
+          if (line.decoded) cur._decoded = true;
           cur.status = "inferred";
           if (line.position !== cur.position) cur.endPosition = line.position;
           cur.joined = cur.endPosition !== undefined ? "across pages" : "across columns";
@@ -720,16 +724,17 @@ function blocksFromPages(pages) {
           continue;
         }
         flush();
-        cur = { kind: "paragraph", lines: [line.text], position: page.position, column: page.twoColumns ? line.column : undefined, status: "original" };
+        cur = { kind: "paragraph", lines: [line.text], position: page.position, column: page.twoColumns ? line.column : undefined, status: "original", _decoded: line.decoded };
       } else {
         cur.lines.push(line.text);
+        if (line.decoded) cur._decoded = true;
       }
       prev = line;
     }
     // footnotes of this page as their own blocks (paragraph flow continues)
     for (const f of page.footnotes) {
       if (f.furniture || f.inElement) continue;
-      blocks.push({ kind: "footnote", text: normalizeText(f.text), position: page.position, status: "original", _pending: true });
+      blocks.push({ kind: "footnote", text: normalizeText(f.text), position: page.position, status: "original", _pending: true, _decoded: f.decoded });
     }
   }
   flush();
@@ -871,8 +876,10 @@ function assignHeadingLevels(blocks) {
 // - substituted: a wrong font encoding gives printable but wrong letters
 //   ("0RGHO $FFHVV" for "Model Access").
 // Both are defects of the file, not of the analysis — every extractor reads
-// the same character codes. They are detected and reported here, never
-// repaired. Undecodable text is judged per page (columns, tables) and per
+// the same character codes. They are detected and reported here. One kind of
+// substitution is repaired, because it is unambiguous: glyph ids passed
+// through as characters (decodeShiftedFonts, below). Everything else is never
+// guessed. Undecodable text is judged per page (columns, tables) and per
 // block (status 'unidentified'); substitution only for the whole text, since
 // a single page of code, formulas or references can look implausible too.
 // The undecodable share is taken among letters, digits and undecodable
@@ -1069,7 +1076,116 @@ function pdfTextQuality(quality, blocks) {
 }
 
 // Whole PDF: pages = [{position, pageW, pageH, runs, graphics}] from the reader.
+// ---------------------------------------------------------------------------
+// Repair: glyph ids passed through as characters
+// ---------------------------------------------------------------------------
+//
+// A composite font with Identity-H encoding and no ToUnicode CMap gives
+// extractors nothing but glyph ids; pdf.js then passes each id through as the
+// character with that number. Fonts converted from TrueType (Times New Roman,
+// Arial … — seen in an IET/IEEE paper written with WPS and Acrobat Distiller
+// 15) keep TrueType's standard glyph order for printable ASCII: glyph 3 is the
+// space, 4 "!", … 36 "A", … 68 "a", … 97 "~" — character = glyph id + 29. The
+// text then reads "'LJLWDO 7ZLQ" for "Digital Twin", digits and punctuation
+// arrive as control codes ("\u0015" for "2").
+// Above glyph 97 fonts differ (in that paper glyph 177 is the en dash, the
+// standard order says "œ"), so those glyphs become U+FFFD and count as
+// undecodable — never guessed. pdf.js turns glyph 3 into a space, so a glyph
+// 32 ("=") cannot be told from a space and stays one.
+// Decoded per font, only when the evidence is clear: the font's raw letters
+// have almost no vowels while the decoded ones have the vowel share of
+// running text, and the decoded text of all such fonts together reads as
+// language (function words) while the raw text did not. Fonts are matched by
+// name, so one font is either decoded everywhere or nowhere. The PDF itself
+// is not changed; the lasting fix is a ToUnicode CMap (font repair).
+
+const GLYPH_SHIFT = 29;
+const GLYPH_ASCII_MIN = 3; // space
+const GLYPH_ASCII_MAX = 97; // "~"
+const GLYPH_STANDARD_MAX = 258; // TrueType's standard order has 258 glyphs
+const SHIFT_MIN_LETTERS = 8; // a font with fewer letters can't be judged
+const SHIFT_VOWEL_GAIN = 0.15; // decoded vowel share must exceed the raw one by this
+const SHIFT_VOWEL_RANGE = [0.25, 0.6]; // vowel share of running text (en/de/fr …)
+const SHIFT_RAW_VOWEL_MAX = 0.2; // shifted text keeps vowels only where "^bflr" were (running text: 0.35–0.45)
+const SHIFT_MIN_WORDS = 30;
+const SHIFT_STOPWORD_SHARE = 0.1; // decoded text of all candidate fonts together
+
+function decodeGlyphIds(str) {
+  let out = "";
+  for (const ch of str) {
+    const c = ch.codePointAt(0);
+    if (/\s/u.test(ch)) out += ch;
+    else if (c >= GLYPH_ASCII_MIN && c <= GLYPH_ASCII_MAX) out += String.fromCharCode(c + GLYPH_SHIFT);
+    else out += "�";
+  }
+  return out;
+}
+
+function vowelShare(text) {
+  const letters = String(text).match(/[A-Za-z]/g) || [];
+  const vowels = letters.filter((ch) => /[aeiouAEIOU]/.test(ch)).length;
+  return { letters: letters.length, share: letters.length ? vowels / letters.length : 0 };
+}
+
+// Decodes the runs of fonts that pass the checks above, in place (r.str, and
+// r.decoded = true). Returns { fonts: [names], before, after } (function-word
+// shares of those fonts' text) or null when nothing was decoded.
+function decodeShiftedFonts(rawPages) {
+  const byFont = new Map();
+  for (const p of rawPages) {
+    for (const r of p.runs || []) {
+      if (typeof r.str !== "string" || !r.str.trim() || r.type3) continue;
+      const key = r.font || "";
+      if (!byFont.has(key)) byFont.set(key, []);
+      byFont.get(key).push(r.str);
+    }
+  }
+  const candidates = [];
+  for (const [font, strs] of byFont) {
+    const raw = strs.join(" ");
+    const chars = [...raw].filter((ch) => !/\s/u.test(ch));
+    // only glyph ids of the standard range — not a CJK or symbol font
+    if (!chars.length || chars.filter((ch) => ch.codePointAt(0) < GLYPH_STANDARD_MAX).length < chars.length * 0.98) continue;
+    const decoded = decodeGlyphIds(raw);
+    const before = vowelShare(raw);
+    const after = vowelShare(decoded);
+    if (after.letters < SHIFT_MIN_LETTERS) continue;
+    if (after.share < SHIFT_VOWEL_RANGE[0] || after.share > SHIFT_VOWEL_RANGE[1]) continue;
+    if (after.share - before.share < SHIFT_VOWEL_GAIN || before.share > SHIFT_RAW_VOWEL_MAX) continue;
+    // a font with enough text must read as language on its own, so a normal
+    // font can't ride along with the decoded ones
+    const own = textPlausibility(decoded);
+    if (own.words >= SHIFT_MIN_WORDS && own.stopwordShare < SHIFT_STOPWORD_SHARE) continue;
+    candidates.push({ font, raw, decoded });
+  }
+  if (!candidates.length) return null;
+  const before = textPlausibility(candidates.map((c) => c.raw).join("\n"));
+  const after = textPlausibility(candidates.map((c) => c.decoded).join("\n"));
+  if (after.words < SHIFT_MIN_WORDS || after.stopwordShare < SHIFT_STOPWORD_SHARE || before.stopwordShare >= PLAUSIBLE_STOPWORD_SHARE) return null;
+  const fonts = new Set(candidates.map((c) => c.font));
+  for (const p of rawPages) {
+    for (const r of p.runs || []) {
+      if (typeof r.str !== "string" || r.type3 || !fonts.has(r.font || "")) continue;
+      r.str = decodeGlyphIds(r.str);
+      r.decoded = true;
+    }
+  }
+  return { fonts: [...fonts], before: before.stopwordShare, after: after.stopwordShare };
+}
+
+function decodedFontsNote(dec) {
+  const names = dec.fonts.map((f) => f.replace(/^[A-Z]{6}\+/, ""));
+  return (
+    `ℹ️ ${names.length === 1 ? "One font" : `${names.length} fonts`} (${names.join(", ")}) carry no Unicode mapping: the PDF gives only glyph ids. ` +
+    `They follow TrueType's standard glyph order and were decoded for printable ASCII (glyph id + 29) — common function words ` +
+    `${pct(dec.before)} before, ${pct(dec.after)} after. Other glyphs of these fonts (dashes, quotation marks, accented letters, ligatures) ` +
+    `can't be decoded this way and appear as U+FFFD; an "=" can't be told from a space. Blocks with decoded text have status 'inferred' — ` +
+    `check a quote against the page image (get_document_element). The PDF itself is unchanged; the lasting fix is a ToUnicode mapping for these fonts.`
+  );
+}
+
 function buildPdfDocument(rawPages, { tagged = false, pageLabels = null } = {}) {
+  const decodedFonts = decodeShiftedFonts(rawPages);
   const quality = rawPages.map((p) => pageTextQuality(p.runs));
   const pages = rawPages.map((p, i) => layoutPage(p.runs, p.pageW, p.pageH, { position: p.position, singleColumn: quality[i].unusable }));
   markFurniture(pages);
@@ -1092,11 +1208,17 @@ function buildPdfDocument(rawPages, { tagged = false, pageLabels = null } = {}) 
   // embedded garbled example (seen in a German textbook).
   const unusable = new Set(quality.map((q, i) => (q.unusable ? pages[i].position : -1)).filter((p) => p >= 0));
   for (const b of blocks) if (undecodableShare(b.text) >= UNDECODABLE_SHARE) b.status = "unidentified";
+  // text decoded from glyph ids: content from the source, characters derived
+  for (const b of blocks) {
+    if (b._decoded && b.status === "original") b.status = "inferred";
+    delete b._decoded;
+  }
   const doc = finalize({ source: "file-pdf", readingOrder: "layout", tagged, pages: pages.length, blocks, elements, twoColumnPages: pages.filter((p) => p.twoColumns).map((p) => p.position) });
   doc.textRuns = rawPages.reduce((n, p) => n + (p.runs || []).filter((r) => typeof r.str === "string" && r.str.trim()).length, 0);
   const tq = pdfTextQuality(quality, blocks);
-  doc.qualityNotes = tq.notes;
+  doc.qualityNotes = decodedFonts ? [decodedFontsNote(decodedFonts), ...tq.notes] : tq.notes;
   delete tq.notes;
+  if (decodedFonts) tq.decodedFonts = decodedFonts.fonts;
   doc.textQuality = tq;
   doc.diagnostics = layoutDiagnostics(pages, elements, doc, unusable);
   const chosen = choosePageLabels(pageLabels, printedPageLabels(pages), pages.length);
@@ -1790,6 +1912,8 @@ export {
   bareToken,
   lineSegments,
   pageTextQuality,
+  decodeGlyphIds,
+  decodeShiftedFonts,
   textPlausibility,
   plausibilityNotes,
   positionRanges,

@@ -765,3 +765,69 @@ test("layoutPage: a table page with a free band in the middle is not two-column;
   for (let i = 0; i < 25; i++) runs.push({ str: `lbl${i}`, x: 330 + (i % 5) * 45, y: 440 - Math.floor(i / 5) * 20, w: 18, size: 7, font: "Helvetica" });
   assert.equal(D.layoutPage(runs, 600, 800).twoColumns, true);
 });
+
+// ---------------------------------------------------------------------------
+// Repair: glyph ids passed through as characters (decodeShiftedFonts)
+// ---------------------------------------------------------------------------
+
+// What pdf.js delivers for an Identity-H font without ToUnicode whose glyphs
+// follow TrueType's standard order: character = glyph id = code - 29
+// (pdf.js turns glyph 3 into a plain space).
+const glyphIds = (s) => [...s].map((ch) => (ch === " " ? " " : String.fromCharCode(ch.charCodeAt(0) - 29))).join("");
+
+const SENTENCES = [
+  "The digital twin workshop is an important scene of intelligent manufacturing in the future,",
+  "which improves the production efficiency of the workshop with the advantage of a combination",
+  "of virtuality and reality. However, there is still a lack of study on the whole life cycle of",
+  "digital twin workshop production and the interaction mechanism between the various systems.",
+];
+
+function shiftedPage(position = 0, { footer = true } = {}) {
+  const runs = [run(glyphIds("Digital Twin Workshop Architecture"), 60, 760, 400, 16, "PDKADC+TimesNewRomanPS-BoldMT")];
+  for (let i = 0; i < 40; i++) runs.push(run(glyphIds(SENTENCES[i % 4]), 60, 720 - i * 12, 480, 10, "PDKAEE+TimesNewRomanPSMT"));
+  runs.push(run(glyphIds("2.1 Introduction to UAF, pp. 753") + String.fromCharCode(177) + glyphIds("768"), 60, 220, 300, 10, "PDKAEE+TimesNewRomanPSMT"));
+  if (footer) runs.push(run("Authorized licensed use limited to: Universitaet Linz. Downloaded from IEEE Xplore.", 60, 30, 400, 7, "Helvetica"));
+  return { position, pageW: 600, pageH: 800, runs, graphics: [] };
+}
+
+test("decodeGlyphIds: glyph ids 3–97 become printable ASCII, other ids U+FFFD, spaces stay", () => {
+  assert.equal(D.decodeGlyphIds(glyphIds("Digital Twin 2.1 [15].")), "Digital Twin 2.1 [15].");
+  assert.equal(D.decodeGlyphIds("\u0015\u0011\u0014"), "2.1", "digits and punctuation arrive as control codes");
+  assert.equal(D.decodeGlyphIds(String.fromCharCode(177) + "瀤"), "��", "above glyph 97 nothing is guessed");
+});
+
+test("buildPdfDocument decodes fonts that give only glyph ids; normal fonts stay; blocks inferred; noted", () => {
+  const doc = D.buildPdfDocument([shiftedPage(0), shiftedPage(1)]);
+  assert.deepEqual(doc.textQuality.decodedFonts.sort(), ["PDKADC+TimesNewRomanPS-BoldMT", "PDKAEE+TimesNewRomanPSMT"]);
+  const text = doc.blocks.map((b) => b.text).join("\n");
+  assert.ok(text.includes("Digital Twin Workshop Architecture"), "the short heading font is decoded too");
+  assert.ok(text.includes("interaction mechanism between the various systems"));
+  assert.ok(text.includes("2.1 Introduction to UAF, pp. 753�768"), "en dash (glyph 177) not guessed");
+  assert.equal(D.search(doc, ["whole life cycle"]).totalHits > 0, true, "phrase search works on decoded text");
+  for (const b of doc.blocks.filter((x) => /digital twin|Introduction/i.test(x.text))) assert.notEqual(b.status, "original", b.text.slice(0, 40));
+  assert.ok(doc.qualityNotes.some((n) => n.includes("glyph ids") && n.includes("TimesNewRomanPSMT") && !n.includes("PDKAEE+")), doc.qualityNotes.join("\n"));
+  assert.ok(!doc.qualityNotes.some((n) => n.includes("doesn't read as natural language")), "no 'garbled' warning after the repair");
+});
+
+test("decodeShiftedFonts leaves normal text alone (English, German, code, CJK, Type 3)", () => {
+  const plainRuns = (font, lines) => lines.map((s, i) => run(s, 60, 760 - i * 12, 480, 10, font));
+  const en = { position: 0, pageW: 600, pageH: 800, graphics: [], runs: plainRuns("TimesNewRomanPSMT", Array(40).fill(SENTENCES).flat()) };
+  const de = { position: 0, pageW: 600, pageH: 800, graphics: [], runs: plainRuns("Arial", Array(30).fill("Der digitale Zwilling wird mit dem physischen System gekoppelt und ist ein Modell für die Entwicklung.")) };
+  const code = { position: 0, pageW: 600, pageH: 800, graphics: [], runs: plainRuns("Courier", Array(30).fill("if (x[i] == 0) { y = f(x, 2); return z->next; } // TODO: XYZ")) };
+  const cjk = { position: 0, pageW: 600, pageH: 800, graphics: [], runs: [...plainRuns("TimesNewRomanPSMT", Array(30).fill(SENTENCES).flat()), run("瀤瀤瀠漓", 60, 40, 60, 10, "DengXian")] };
+  for (const [name, page] of Object.entries({ en, de, code, cjk })) {
+    const before = page.runs.map((r) => r.str);
+    assert.equal(D.decodeShiftedFonts([page]), null, name);
+    assert.deepEqual(page.runs.map((r) => r.str), before, `${name}: runs unchanged`);
+  }
+  // Type 3 runs are never decoded (their codes are per-font numbers, not glyph ids of a TrueType order)
+  const t3 = shiftedPage(0, { footer: false });
+  for (const r of t3.runs) r.type3 = true;
+  assert.equal(D.decodeShiftedFonts([t3]), null);
+});
+
+test("decodeShiftedFonts needs clear evidence: too little text is not decoded", () => {
+  const page = { position: 0, pageW: 600, pageH: 800, graphics: [], runs: [run(glyphIds("Digital Twin Workshop Architecture"), 60, 760, 400, 16, "X+TimesNewRomanPS-BoldMT")] };
+  assert.equal(D.decodeShiftedFonts([page]), null, "a lone title can't prove the font is shifted");
+  assert.equal(page.runs[0].str, glyphIds("Digital Twin Workshop Architecture"));
+});

@@ -894,6 +894,16 @@ function formatFullTextResult(result, item_key) {
   switch (result.status) {
     case "content": {
       const status = indexingStatusLine(result);
+      // "Fully indexed" counts processed pages, not readable text: a garbled
+      // index must not open with a reassuring line, so its warning comes first.
+      const warnings = plausibilityNotes(textPlausibility(result.content));
+      if (warnings.length) {
+        return (
+          `${warnings.join("\n")}\n${status}\n` +
+          `ℹ️ Pass 'query' or 'outline' (or the parent item's key) to read the original file instead: fonts that give only ` +
+          `glyph ids are decoded there where that is unambiguous, and the notes say what could not be read.\n\n${result.content}`
+        );
+      }
       return `${status}\n\n${result.content}`;
     }
     case "no-index":
@@ -2492,7 +2502,7 @@ defineTool(
       "Text of a Zotero attachment (PDF or web snapshot). Pass the attachment's item key. " +
       "Without query/outline: Zotero's whole full-text index as plain text, prefixed with a one-line " +
       "indexing status (⚠️ partial index, ℹ️ complete, or ℹ️ extent unknown) — check it before treating " +
-      "the text as complete.\n" +
+      "the text as complete; an index that doesn't read as language is preceded by a ⚠️ warning.\n" +
       "With 'query' or 'outline' the original file is downloaded and analysed (layout: columns, reading " +
       "order, footnotes, headings, tables, figures); if that isn't possible Zotero's index is used and " +
       "'notes' says why. Returns JSON. 'query' is an EXACT, case-insensitive word/phrase search (also " +
@@ -2503,7 +2513,7 @@ defineTool(
       "sentence after each, plus all detected tables/figures — use it to decide where to read. 'page' " +
       "restricts query/outline to those pages; alone it returns the text blocks of those pages.\n" +
       "Every block/element has a 'status': 'original' (content and structure as in the source), " +
-      "'inferred' (content from the source, structure derived from the layout — e.g. a paragraph joined " +
+      "'inferred' (content from the source, structure or characters derived — e.g. a paragraph joined " +
       "across a column or page break, a heading found by its font, a table grid from aligned text, a " +
       "figure area from drawn lines; check with get_document_element's image), 'unidentified' (no " +
       "interpretation possible, image only — also text from a page whose fonts carry no Unicode mapping). Every block/element/hit carries 'page' — how to cite it: " +
@@ -2519,7 +2529,11 @@ defineTool(
       "The text itself is checked too: pages whose characters are mostly control codes (fonts without Unicode " +
       "mapping, e.g. Type 3 bitmap fonts) are reported as having no usable text layer, a text with few letters or " +
       "almost no common function words as garbled (wrong font encoding), and an OCR text layer as such — these are " +
-      "defects of the PDF, not of the analysis; read such pages from the page image.",
+      "defects of the PDF, not of the analysis; read such pages from the page image. One defect is repaired: fonts " +
+      "that give only glyph ids (no Unicode mapping) but follow TrueType's standard glyph order are decoded for " +
+      "printable ASCII when the result clearly reads as language — their blocks have status 'inferred', a note names " +
+      "the fonts, and their other glyphs (dashes, quotation marks, accents) appear as U+FFFD. Zotero's index is never " +
+      "decoded: without query/outline a garbled index opens with a ⚠️ warning instead of the indexing status.",
     inputSchema: {
       item_key: z
         .string()

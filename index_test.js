@@ -1196,6 +1196,20 @@ test("formatFullTextResult prepends an ℹ️ confirmation (not a false ⚠️) 
   assert.ok(text.endsWith("full text here"));
 });
 
+test("formatFullTextResult opens with a ⚠️ warning, not 'Fully indexed', when the index text is garbled", async () => {
+  const { formatFullTextResult } = await freshImport({});
+  // glyph ids passed through (ACUV7ZMC): "'LJLWDO 7ZLQ" = "Digital Twin"
+  const garbled = Array(60).fill("'LJLWDO 7ZLQ :RUNVKRS $UFKLWHFWXUH 'HVLJQ %DVHG RQ 8$) 7KH GLJLWDO WZLQ ZRUNVKRS LV DQ LPSRUWDQW VFHQH").join(" ");
+  const text = formatFullTextResult({ status: "content", content: garbled, indexedPages: 7, totalPages: 7 }, "K");
+  assert.ok(text.startsWith("⚠️"), text.slice(0, 80));
+  assert.ok(text.includes("Fully indexed: 7 of 7 pages"));
+  assert.ok(text.includes("Pass 'query' or 'outline'"));
+  assert.ok(text.endsWith(garbled));
+  // readable text keeps the plain status line
+  const plain = Array(60).fill("The digital twin workshop is an important scene of intelligent manufacturing in the future").join(" ");
+  assert.ok(formatFullTextResult({ status: "content", content: plain, indexedPages: 7, totalPages: 7 }, "K").startsWith("ℹ️ Fully indexed"));
+});
+
 test("formatFullTextResult prepends an ℹ️ unknown-completeness notice when no indexing fields are present at all", async () => {
   const { formatFullTextResult } = await freshImport({});
   const text = formatFullTextResult({ status: "content", content: "248610 chars, cuts off mid-sentence" }, "K");

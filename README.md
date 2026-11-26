@@ -146,11 +146,29 @@ downloads the original file and analyses it, answering in JSON:
     than 3% common function words (en/de/fr/es/it/nl, ≥ 300 words) or fewer than
     50% letters (≥ 2000 characters) → a note; a phrase search can fail although
     the phrase is in the document.
+  - *Glyph ids passed through (repaired):* one kind of substitution is decoded,
+    because it is unambiguous. A composite font (Identity-H) without ToUnicode
+    gives only glyph ids, and pdf.js passes them through as characters. Fonts
+    converted from TrueType keep its standard glyph order for printable ASCII
+    (glyph 3 = space … 97 = `~`), so character = glyph id + 29 ("'LJLWDO 7ZLQ" →
+    "Digital Twin", control code U+0015 → "2"). Decoded per font only when the
+    raw letters have almost no vowels (≤ 20%), the decoded ones the vowel share
+    of running text (25–60%, at least 15 points more), a font with ≥ 30 words
+    reads as language on its own, and all such fonts together reach ≥ 10%
+    function words (raw < 3%). Glyphs above 97 differ between fonts and become
+    U+FFFD (never guessed); "=" (glyph 32) can't be told from a space. Blocks
+    with decoded text get `status: "inferred"`, and a note names the fonts. Type 3
+    fonts are never decoded this way, and neither is Zotero's index. The PDF is
+    not changed; the lasting fix is a ToUnicode CMap. First case: ACUV7ZMC (IET
+    proceedings, WPS + Acrobat Distiller 15; 4 Times New Roman fonts, function
+    words 0% → 28.7%, page 1 checked against OCR: 620 of 621 words agree).
   - *OCR:* pages whose text is in Tesseract's invisible `GlyphLessFont` are named,
     since OCR text can contain recognition errors.
-  The same plausibility check runs on Zotero's index when it is used, and in
-  `audit_index_coverage` / `search_items(check_library_coverage)` as a fourth
-  case, `check_implausible` (default on; costs no extra requests).
+  The same plausibility check runs on Zotero's index when it is used (also for
+  the plain text without `query`/`outline`, where a ⚠️ warning then comes before
+  the "Fully indexed" line), and in `audit_index_coverage` /
+  `search_items(check_library_coverage)` as a fourth case, `check_implausible`
+  (default on; costs no extra requests).
 - **Web snapshots (parse5):** headings, paragraphs, tables, images straight from
   the HTML (also from Zotero's ZIP snapshots). No page numbers.
 - **Fallback:** no stored file, a link-only attachment, or a file that can't be
@@ -167,7 +185,7 @@ alone it returns the text blocks of those pages), `source` (`auto`/`file`/`index
 
 Every block and element has a `status`: `original` (content and structure as in
 the source), `inferred` (content from the source, structure derived from the
-layout — check with the evidence image), `unidentified` (no interpretation,
+layout, or characters decoded from glyph ids — check with the evidence image), `unidentified` (no interpretation,
 image only — also text that is mostly control codes, see *Text check*). Text is normalized silently: accents stored next to their letter are put back on it
 (`J ́erˆome` → `Jérôme`), ligatures are split (`ﬁ` → `fi`).
 
