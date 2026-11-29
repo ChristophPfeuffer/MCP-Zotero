@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as D from "./document.js";
 import { assessment, assessmentInput } from "./assess.js";
-import { createJobManager, previousAssessment, clampConcurrency } from "./jobs.js";
+import { createJobManager, previousAssessment, noteMismatch, clampConcurrency } from "./jobs.js";
 import { buildInfo } from "./build-info.js";
 import { codeHash } from "./zotero-write.js";
 import * as F from "./analysis-fingerprint.js";
@@ -129,7 +129,7 @@ test("jobs: a writing run needs code from git; a dry run doesn't", async () => {
   }
 });
 
-test("jobs (real workers and pdf.js): dry run analyses, reports, writes nothing; a writing run tags, notes, marks 'assessing' in batches", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+test("jobs (real workers and pdf.js): dry run analyses, reports, writes nothing; a writing run writes the note first and the tags last, no 'in progress' tag", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "jobs-"));
   try {
     const pdfs = F.realPdfs();
@@ -153,7 +153,9 @@ test("jobs (real workers and pdf.js): dry run analyses, reports, writes nothing;
     await m.settled(w.jobId);
     assert.equal(m.status(w.jobId).state, "done");
     const tagWrites = z.writes.filter((x) => x.kind === "tags");
-    assert.deepEqual(tagWrites[0].updates.map((u) => [u.key, u.values]), [["OCRPDF01", ["assessing"]], ["PLAIN001", ["assessing"]], ["NOFILE01", ["assessing"]], ["ORPHAN01", ["assessing"]]], "one request for the batch");
+    assert.ok(!tagWrites.some((x) => x.updates.some((u) => u.values.includes("assessing"))), "no 'in progress' tag");
+    const order = z.writes.filter((x) => (x.kind === "note" && x.marker.attachmentKey === "OCRPDF01") || (x.kind === "tags" && x.updates[0].key === "OCRPDF01")).map((x) => x.kind);
+    assert.deepEqual(order, ["note", "tags"], "the tags come last: they say the unit is complete");
     assert.ok(tagWrites.some((x) => x.updates[0].key === "OCRPDF01" && x.updates[0].values.join() === "plausible,ocr"));
     assert.ok(tagWrites.some((x) => x.updates[0].key === "NOFILE01" && x.updates[0].values.join() === "no-file"));
     const note = z.writes.find((x) => x.kind === "note");
@@ -256,4 +258,27 @@ test("analysis fingerprint: every case comes out as intended, the hash is stable
   assert.equal(await F.analysisFingerprint(), hash);
   const docs = readFileSync(new URL("./docs/analysis-versions.md", import.meta.url), "utf8");
   assert.ok(docs.includes(`\`${hash}\``), `The analysis fingerprint is now ${hash}: describe what changed in docs/analysis-versions.md (a section with \`${hash}\` in its heading).`);
+});
+
+test("noteMismatch: a note of the MCP must name the build of the tags and the file's MD5", () => {
+  const md5 = "0123456789abcdef0123456789abcdef";
+  assert.equal(noteMismatch(null, { build: "3de21eb", md5 }), null, "no note");
+  assert.equal(noteMismatch({ commit: "3de21eb", md5 }, { build: "3de21eb", md5 }), null, "consistent");
+  assert.deepEqual(noteMismatch({ commit: "c2821bc", md5 }, { build: "3de21eb", md5 }), { build: { note: "c2821bc", tags: "3de21eb" } }, "cut off between note and tags");
+  assert.deepEqual(noteMismatch({ commit: "c2821bc", md5 }, { build: null, md5 }), { tags: "no MCP-build tag, but a note of the MCP" });
+  assert.deepEqual(noteMismatch({ commit: "c2821bc", md5: "f".repeat(32) }, { build: "c2821bc", md5 }), { md5: { note: "f".repeat(32), file: md5 } }, "the file changed since the note");
+});
+
+test("jobs: a note that doesn't match the tags is reported (also in a dry run)", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jobs-"));
+  try {
+    const z = fakeZotero([att("OCRPDF01", { tags: [{ tag: "text:plausible" }, { tag: "MCP-build:3de21eb" }] })]);
+    z.writer.inspectNote = async () => ({ key: "NOTE0001", marker: { commit: "c2821bc", md5: "0123456789abcdef0123456789abcdef" } });
+    const m = manager(z, { OCRPDF01: { bytes: F.realPdfs().ocr, source: "local" } }, { dir });
+    const j = await m.start({ library: LIB, all: true }, { dryRun: true });
+    await m.settled(j.jobId);
+    assert.deepEqual(m.status(j.jobId).noteMismatch.items, [{ key: "OCRPDF01", note: "NOTE0001", build: { note: "c2821bc", tags: "3de21eb" } }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

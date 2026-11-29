@@ -2,6 +2,9 @@
 // unit per attachment (read the file, analyse it, write tags and note), run
 // in the background inside the MCP so the model can start and watch it.
 //
+// - No "in progress" tag: an attachment keeps its last complete assessment
+//   until the new one is written (note first, tags last); an unchanged
+//   result writes nothing.
 // - A job is persisted (CACHE_DIR/jobs/<id>.json) after every unit: after a
 //   restart of Claude Desktop it shows as 'interrupted' and 'resume' goes on
 //   where it stopped (a unit cut off mid-way runs again — units are
@@ -25,12 +28,23 @@ import { indexAssessment } from "./document.js";
 
 const MAX_CONCURRENCY = 4;
 const DEFAULT_CONCURRENCY = 2;
-const ASSESSING_BATCH = 50;
 const SAVE_EVERY_MS = 2000;
 const BUILD_TAG = /^MCP-build:([0-9a-f]{7,40})$/;
 const TEXT_TAG = /^text:(plausible|ocr|repaired|image-only|garbled|assessing|no-file|error)$/;
 
-const clampConcurrency = (n) => Math.max(1, Math.min(MAX_CONCURRENCY, Math.floor(Number(n)) || DEFAULT_CONCURRENCY));
+// The MCP's note against the attachment's tags: the note's marker must name
+// the build of the MCP-build tag and the attachment's current MD5. Returns
+// what doesn't match, or null (also when there is no note or no tags yet).
+function noteMismatch(marker, { build, md5 }) {
+  if (!marker) return null;
+  const out = {};
+  if (!build) out.tags = "no MCP-build tag, but a note of the MCP";
+  else if (marker.commit !== build) out.build = { note: marker.commit || null, tags: build };
+  if (md5 && marker.md5 && marker.md5 !== md5) out.md5 = { note: marker.md5, file: md5 };
+  return Object.keys(out).length ? out : null;
+}
+
+const clampConcurrency =(n) => Math.max(1, Math.min(MAX_CONCURRENCY, Math.floor(Number(n)) || DEFAULT_CONCURRENCY));
 
 // The MCP's own tags on an attachment: which build assessed it, which values.
 function previousAssessment(tags) {
@@ -111,11 +125,13 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
     if (counts.failed) out.failed = report("failed");
     if (counts["no-parent"]) out.noParent = { note: "PDFs without a parent item must not exist in the library — assign them to an item; they were skipped.", items: report("no-parent") };
     if (counts["no-file"]) out.noFile = report("no-file");
+    const mism = job.units.filter((u) => u.noteMismatch);
+    if (mism.length) out.noteMismatch = { note: "The MCP's note didn't match the tags before this run (an earlier run stopped between note and tags, or the file changed); this run wrote both anew unless it was a dry run.", items: mism.slice(0, 50).map((u) => ({ key: u.key, ...u.noteMismatch })) };
     const edited = job.units.filter((u) => u.note && /edited/.test(u.note.action));
     if (edited.length) out.editedNotes = edited.slice(0, 50).map((u) => ({ key: u.key, parentKey: u.parentKey, ...u.note }));
     if (job.notes && job.notes.length) out.notes = job.notes;
     if (job.error) out.error = job.error;
-    if (detail) out.items = job.units.map((u) => ({ key: u.key, state: u.state, values: u.values || null, finding: u.finding ?? null, file: u.file || null, ms: u.ms || null, ...(u.oldBuild ? { oldBuild: u.oldBuild } : {}), ...(u.note ? { note: u.note.action } : {}), ...(u.error ? { error: u.error } : {}) }));
+    if (detail) out.items = job.units.map((u) => ({ key: u.key, state: u.state, values: u.values || null, finding: u.finding ?? null, file: u.file || null, ms: u.ms || null, ...(u.oldBuild ? { oldBuild: u.oldBuild } : {}), ...(u.note ? { note: u.note.action } : {}), ...(u.tags ? { tags: u.tags } : {}), ...(u.error ? { error: u.error } : {}) }));
     return out;
   }
 
@@ -140,7 +156,7 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
       const runnable = [];
       for (const u of job.units) {
         if (!["pending", "needs-decision"].includes(u.state)) continue;
-        if (!job.dryRun && u.oldBuild && u.oldBuild !== current && !u.oldValues.includes("assessing")) {
+        if (!job.dryRun && u.oldBuild && u.oldBuild !== current) {
           const d = job.decisions[u.oldBuild];
           if (!d) {
             u.state = "needs-decision";
@@ -156,15 +172,14 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
       }
       persist(true);
       const library = job.library;
-      // text:assessing for a batch at once (one request per 50)
-      const mark = async (batch) => {
-        if (job.dryRun || !batch.length) return;
-        await deps.writer.setTextTags(library, batch.map((u) => ({ key: u.key, values: ["assessing"] })));
-      };
-      // the pool
+      // No "in progress" tag (decided 2026-11-29): an attachment keeps its
+      // last complete assessment (or none = not assessed) until the new one
+      // is written, and an unchanged result writes nothing. Where a run
+      // stopped is in this job file ('interrupted', open units, 'resume'); a
+      // unit cut off between its note and its tags shows up as a note whose
+      // marker doesn't match the tags (noteMismatch, reported in the status).
       const n = Math.min(job.concurrency, runnable.length || 1);
       const queue = [...runnable];
-      let marked = 0;
       const pending = new Map();
       let nextId = 0;
       const analyse = (w, bytes) =>
@@ -215,11 +230,18 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
           const a = assessment(input, { attachmentKey: u.key });
           u.values = a.values;
           u.finding = a.finding;
+          // does the MCP's existing note belong to the existing tags? (an
+          // earlier run cut off between note and tags, or a changed file)
+          const prior = deps.writer.inspectNote ? await deps.writer.inspectNote(library, u.parentKey, u.key).catch(() => null) : null;
+          const mismatch = noteMismatch(prior && prior.marker, { build: u.oldBuild, md5: u.data.md5 });
+          if (mismatch) u.noteMismatch = { note: prior.key, ...mismatch };
           if (!job.dryRun) {
-            const t = await deps.writer.setTextTags(library, [{ key: u.key, values: a.values }]);
-            if (t.failed.length) throw new Error(`writing the tags failed: ${t.failed[0].code} ${t.failed[0].message}`);
+            // the note first, the tags last: the tags say the unit is complete
             const marker = { attachmentKey: u.key, md5: u.data.md5 || null, analysis: fingerprint };
             u.note = a.finding ? await deps.writer.upsertNote(library, u.parentKey, marker, a.content) : await deps.writer.removeNote(library, u.parentKey, u.key);
+            const t = await deps.writer.setTextTags(library, [{ key: u.key, values: a.values }]);
+            if (t.failed.length) throw new Error(`writing the tags failed: ${t.failed[0].code} ${t.failed[0].message}`);
+            if (t.unchanged.length) u.tags = "unchanged";
           } else {
             u.wouldWrite = { tags: a.values, note: a.finding ? a.content : null };
           }
@@ -234,16 +256,7 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
       };
       await Promise.all(
         workers.map(async (w) => {
-          while (queue.length && !entry.cancel) {
-            const idx = runnable.length - queue.length;
-            if (idx >= marked) {
-              // mark the next batch before its first unit starts
-              const batch = runnable.slice(marked, marked + ASSESSING_BATCH);
-              marked += batch.length;
-              await mark(batch);
-            }
-            await one(w, queue.shift());
-          }
+          while (queue.length && !entry.cancel) await one(w, queue.shift());
         })
       );
       job.finishedMs = Date.now();
@@ -386,4 +399,4 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
   return { start, status, list, resume, cancel, decide, settled };
 }
 
-export { createJobManager, previousAssessment, clampConcurrency, DEFAULT_CONCURRENCY, MAX_CONCURRENCY };
+export { createJobManager, previousAssessment, noteMismatch, clampConcurrency, DEFAULT_CONCURRENCY, MAX_CONCURRENCY };

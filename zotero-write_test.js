@@ -98,8 +98,9 @@ const attachment = (key, tags = [], extra = {}) => ({ key, version: 5, data: { i
 test("textTags: known values in a fixed order; standalone values can't be combined", () => {
   assert.deepEqual(W.textTags(["ocr", "plausible", "ocr"]), ["text:plausible", "text:ocr"]);
   assert.deepEqual(W.textTags(["image-only", "garbled", "repaired"]), ["text:repaired", "text:image-only", "text:garbled"]);
-  assert.deepEqual(W.textTags(["assessing"]), ["text:assessing"]);
-  assert.throws(() => W.textTags(["assessing", "ocr"]), /can't be combined/);
+  assert.deepEqual(W.textTags(["no-file"]), ["text:no-file"]);
+  assert.throws(() => W.textTags(["error", "ocr"]), /can't be combined/);
+  assert.throws(() => W.textTags(["assessing"]), /Unknown 'text:' value 'assessing'/, "retired: no longer written");
   assert.throws(() => W.textTags(["suspect"]), /Unknown 'text:' value 'suspect'/);
   assert.throws(() => W.textTags([]), /No 'text:' value/);
 });
@@ -408,8 +409,8 @@ test("MCP-build tag: written with the 'text:' tags, replaced on the next assessm
   const api = mockZotero({ items: [attachment("AAAAAAAA", [{ tag: "MCP-build:3de21eb" }, { tag: "text:ocr" }, { tag: "MCP build notes" }])] });
   await writer(api, { commit: "a7c91f0" }).setTextTags(LIB, [{ key: "AAAAAAAA", values: ["plausible"] }]);
   assert.deepEqual(api.store.get("AAAAAAAA").data.tags, [{ tag: "MCP build notes" }, { tag: "text:plausible" }, { tag: "MCP-build:a7c91f0" }]);
-  await writer(api).setTextTags(LIB, [{ key: "AAAAAAAA", values: ["assessing"] }]);
-  assert.deepEqual(api.store.get("AAAAAAAA").data.tags, [{ tag: "MCP build notes" }, { tag: "text:assessing" }], "without a build no MCP-build tag");
+  await writer(api).setTextTags(LIB, [{ key: "AAAAAAAA", values: ["error"] }]);
+  assert.deepEqual(api.store.get("AAAAAAAA").data.tags, [{ tag: "MCP build notes" }, { tag: "text:error" }], "without a build no MCP-build tag");
   await assert.rejects(writer(api).setTextTags(LIB, [{ key: "AAAAAAAA", values: ["ocr"], build: "main" }]), /Invalid build 'main'/);
 });
 

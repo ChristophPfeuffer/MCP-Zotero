@@ -85,9 +85,13 @@ as a background job inside the MCP (one unit per PDF attachment):
 - **Tags** on the attachment: one `text:` tag per page class found
   (`text:plausible`, `text:ocr`, `text:repaired`, `text:image-only`),
   `text:garbled` when the whole text fails the language test, `text:no-file`,
-  `text:error`, `text:assessing` while a batch of 50 is in progress, and
-  `MCP-build:<commit>` naming the build. Only these tags are ever replaced;
-  every other tag stays (also one that merely starts with `text:`).
+  `text:error`, and `MCP-build:<commit>` naming the build. No tag means not
+  assessed. There is no "in progress" tag: an attachment keeps its last
+  complete assessment until the new one is written (the note first, the tags
+  last), and an unchanged result writes nothing. Where a run stopped is in the
+  job; a note whose marker doesn't match the tags (cut off between the two, or
+  a changed file) is reported as `noteMismatch`. Only these tags are ever
+  replaced; every other tag stays (also one that merely starts with `text:`).
 - **Note** under the parent item, only when there is a finding: page ranges per
   class, characters not repaired, blocks of undecodable characters, the
   whole-text check, Zotero's index, what to do. The last line is a marker

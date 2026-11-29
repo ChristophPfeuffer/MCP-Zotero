@@ -29,10 +29,13 @@ const BATCH = 50; // Zotero: "Up to 50 ... items can be created/updated in a sin
 const MAX_ATTEMPTS = 4; // per request, for 412/429/503 and network errors
 const TEXT_PREFIX = "text:";
 
-// The assessment values. 'assessing', 'no-file' and 'error' stand alone; the
+// The assessment values. 'no-file' and 'error' stand alone; the
 // classes (and 'garbled', the whole-text finding) can be combined.
 const TEXT_CLASSES = ["plausible", "ocr", "repaired", "image-only", "garbled"];
-const TEXT_ALONE = ["assessing", "no-file", "error"];
+const TEXT_ALONE = ["no-file", "error"];
+// 'text:assessing' was written by the first prototype (before 2026-11-29
+// evening) and is no longer: still the MCP's own, so it is removed when found.
+const RETIRED = ["assessing"];
 
 // Checks a set of 'text:' values and returns their tags ("text:ocr" …), in a
 // fixed order so that the same result always gives the same tags.
@@ -51,7 +54,7 @@ function textTags(values) {
 // The item's tags with the MCP's own 'text:' tags (the values above) replaced
 // by `tags`. Every other tag stays unchanged, with its type and in its order —
 // also one that merely starts with 'text:' (e.g. "text: checked by hand").
-const OWN_TAGS = new Set([...TEXT_CLASSES, ...TEXT_ALONE].map((v) => TEXT_PREFIX + v));
+const OWN_TAGS = new Set([...TEXT_CLASSES, ...TEXT_ALONE, ...RETIRED].map((v) => TEXT_PREFIX + v));
 // The build that assessed the attachment: "MCP-build:<short git commit>" —
 // the MCP's too, replaced with the 'text:' tags.
 const BUILD_PREFIX = "MCP-build:";
@@ -549,12 +552,13 @@ function createWriter({
   // Read only: the MCP's note for an attachment and what was edited in it.
   // With the current result ({marker, content}) and the same file and
   // a rebuildable original, also the line-by-line diff against the original.
+  // Reads only, so it works without ZOTERO_WRITE (dry runs) — a key is needed.
   async function inspectNote(library, parentKey, attachmentKey, current = null) {
-    guard();
+    if (!apiKey) throw new Error("Reading notes needs ZOTERO_API_KEY.");
     const existing = parentKey ? await findNote(library, parentKey, attachmentKey) : null;
     if (!existing) return null;
-    const out = { key: existing.key, edits: noteEdits(existing.data.note) };
     const old = parseMarker(existing.data.note);
+    const out = { key: existing.key, marker: old, edits: noteEdits(existing.data.note) };
     if (current && rebuildable(old, current.content)) {
       out.diff = noteDiff(noteHtml({ ...old, ...current.marker, commit: old.commit, analysis: old.analysis, checked: old.checked }, current.content), existing.data.note);
     }

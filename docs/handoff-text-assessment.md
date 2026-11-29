@@ -118,3 +118,5 @@ TODO on the Alienware:
 5. Mac mini: the same measurement and the `installMAC.command` path are still unchecked.
 
 TODO after the test runs (Uwe, 2026-11-29): make the library type consistent. `index.js` uses `groups`/`users` internally (as in the URLs), the tools and `zotero-write.js` take `group`/`user`; the job code converts at the boundary (`assessmentAttachments`, `assess_attachments`). Target: one representation `{type: "group"|"user", id}` everywhere, turned into `/groups/…` only where a URL is built. Touches every tool in `index.js`, so its own step with its own tests.
+
+Decision 2026-11-29 evening (changes D5): no `text:assessing`. An attachment keeps its last complete assessment (or no `text:` tag = not assessed) until the new one is written; a unit writes the note first and the tags last; an unchanged result writes nothing. Aborts: the job file (`interrupted`, open units, `resume`); a note whose marker (commit, MD5) doesn't match the tags is reported as `noteMismatch`. Old `text:assessing` tags from the prototype are removed as the MCP's own.
