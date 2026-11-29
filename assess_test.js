@@ -272,12 +272,60 @@ test("noteMismatch: a note of the MCP must name the build of the tags and the fi
 test("jobs: a note that doesn't match the tags is reported (also in a dry run)", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "jobs-"));
   try {
-    const z = fakeZotero([att("OCRPDF01", { tags: [{ tag: "text:plausible" }, { tag: "MCP-build:3de21eb" }] })]);
+    const z = fakeZotero([att("OCRPDF01", { tags: [{ tag: "text:plausible" }, { tag: "MCP-build:1a6df17" }] })]);
     z.writer.inspectNote = async () => ({ key: "NOTE0001", marker: { commit: "c2821bc", md5: "0123456789abcdef0123456789abcdef" } });
     const m = manager(z, { OCRPDF01: { bytes: F.realPdfs().ocr, source: "local" } }, { dir });
     const j = await m.start({ library: LIB, all: true }, { dryRun: true });
     await m.settled(j.jobId);
-    assert.deepEqual(m.status(j.jobId).noteMismatch.items, [{ key: "OCRPDF01", note: "NOTE0001", build: { note: "c2821bc", tags: "3de21eb" } }]);
+    assert.deepEqual(m.status(j.jobId).noteMismatch.items, [{ key: "OCRPDF01", note: "NOTE0001", build: { note: "c2821bc", tags: "1a6df17" } }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("jobs: attachments already assessed by this build are skipped ('current'), unless recheck", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jobs-"));
+  try {
+    const z = fakeZotero([att("SAMEBLD1", { tags: [{ tag: "text:plausible" }, { tag: "MCP-build:3de21eb" }] }), att("FRESH001")]);
+    const files = { SAMEBLD1: { bytes: F.realPdfs().table, source: "local" }, FRESH001: { bytes: F.realPdfs().table, source: "local" } };
+    const m = manager(z, files, { dir });
+    const j = await m.start({ library: LIB, all: true }, { dryRun: false });
+    await m.settled(j.jobId);
+    assert.deepEqual(m.status(j.jobId).counts, { current: 1, done: 1 });
+    assert.ok(!z.writes.some((x) => (x.kind === "tags" && x.updates.some((u) => u.key === "SAMEBLD1")) || x.key === "SAMEBLD1"), "nothing read or written for it");
+    const r = await m.start({ library: LIB, all: true }, { dryRun: true, recheck: true });
+    await m.settled(r.jobId);
+    assert.deepEqual(m.status(r.jobId).counts, { done: 2 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("jobs: an attachment of this build is assessed again when its file changed since the MCP's note (MD5 in the marker)", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jobs-"));
+  try {
+    const tags = [{ tag: "text:ocr" }, { tag: "MCP-build:3de21eb" }];
+    const z = fakeZotero([att("CHANGED1", { tags, md5: "1".repeat(32) }), att("SAMEFILE", { tags, md5: "2".repeat(32) })]);
+    const files = { CHANGED1: { bytes: F.realPdfs().table, source: "local" }, SAMEFILE: { bytes: F.realPdfs().table, source: "local" } };
+    const m = createJobManager({
+      dir,
+      concurrency: "1",
+      deps: {
+        listAttachments: z.listAttachments,
+        listNoteMarkers: async () => new Map([["CHANGED1", { md5: "f".repeat(32) }], ["SAMEFILE", { md5: "2".repeat(32) }]]),
+        getFile: async (a) => files[a.key],
+        getIndex: async () => null,
+        writer: z.writer,
+        build: { commit: "3de21eb" },
+        fingerprint: async () => "a1b2c3d4",
+      },
+    });
+    const j = await m.start({ library: LIB, all: true }, { dryRun: true });
+    await m.settled(j.jobId);
+    const s = m.status(j.jobId, { detail: true });
+    assert.deepEqual(s.counts, { done: 1, current: 1 });
+    assert.equal(s.items.find((u) => u.key === "CHANGED1").state, "done");
+    assert.deepEqual(s.fileChanged.items, ["CHANGED1"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

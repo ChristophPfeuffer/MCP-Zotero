@@ -18,6 +18,8 @@
 //   decided by the job: it waits in 'needs-decision' until the user says
 //   'keep' (old result stays) or 'rerun' for that build. The other units go on.
 // - Never from a cache: every unit reads the file and analyses it afresh.
+//   An attachment already assessed by the running build (its MCP-build tag)
+//   is skipped ('current') unless the job is started with recheck.
 
 import { Worker } from "node:worker_threads";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -125,6 +127,8 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
     if (counts.failed) out.failed = report("failed");
     if (counts["no-parent"]) out.noParent = { note: "PDFs without a parent item must not exist in the library — assign them to an item; they were skipped.", items: report("no-parent") };
     if (counts["no-file"]) out.noFile = report("no-file");
+    const changed = job.units.filter((u) => u.fileChanged);
+    if (changed.length) out.fileChanged = { note: "The file changed since the MCP's note was written (MD5): assessed again although this build had assessed it.", items: changed.slice(0, 50).map((u) => u.key) };
     const mism = job.units.filter((u) => u.noteMismatch);
     if (mism.length) out.noteMismatch = { note: "The MCP's note didn't match the tags before this run (an earlier run stopped between note and tags, or the file changed); this run wrote both anew unless it was a dry run.", items: mism.slice(0, 50).map((u) => ({ key: u.key, ...u.noteMismatch })) };
     const edited = job.units.filter((u) => u.note && /edited/.test(u.note.action));
@@ -156,6 +160,17 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
       const runnable = [];
       for (const u of job.units) {
         if (!["pending", "needs-decision"].includes(u.state)) continue;
+        // assessed by this very build: the result would be the same (the
+        // analysis is deterministic) — skipped, unless a recheck is asked for
+        // or the file changed since: the MCP's note names the MD5 of the file
+        // it was written for (only PDFs with a finding have a note; for the
+        // others a replaced file is only seen with recheck)
+        const fileChanged = Boolean(u.noteMd5 && u.data.md5 && u.noteMd5 !== u.data.md5);
+        if (fileChanged) u.fileChanged = true;
+        if (u.oldBuild && u.oldBuild === current && !job.recheck && !fileChanged) {
+          u.state = "current";
+          continue;
+        }
         if (!job.dryRun && u.oldBuild && u.oldBuild !== current) {
           const d = job.decisions[u.oldBuild];
           if (!d) {
@@ -285,7 +300,7 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
 
   // Starts a job and returns at once (the work goes on in the background).
   // input: {library: {type,id}, itemKeys?, collection?, tag?, all?}
-  async function start(input, { dryRun = true, concurrency: c } = {}) {
+  async function start(input, { dryRun = true, concurrency: c, recheck = false } = {}) {
     const build = deps.build;
     if (!dryRun) {
       if (!build.commit) throw new Error(`Writing runs need code that is in git: ${build.reason || "no commit known"}. Commit (and install) the code, or start a dry run (dryRun: true).`);
@@ -299,6 +314,7 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
       library: input.library,
       dryRun,
       concurrency: c ? clampConcurrency(c) : defaultConcurrency,
+      recheck: Boolean(recheck),
       build: { commit: build.commit || null, ...(build.commit ? {} : { reason: build.reason || null }) },
       analysis: null,
       decisions: {},
@@ -314,9 +330,13 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
       try {
         job.analysis = await deps.fingerprint();
         const attachments = await deps.listAttachments(input);
+        // the MCP's notes of the library at once (one request per 100), for
+        // the MD5 of the file each was written for
+        const notes = deps.listNoteMarkers ? await deps.listNoteMarkers(input.library) : new Map();
         job.units = attachments.map((a) => {
           const prev = previousAssessment(a.data.tags);
-          return { key: a.key, parentKey: a.data.parentItem || null, title: a.data.title || null, data: { md5: a.data.md5 || null, filename: a.data.filename || null, parentItem: a.data.parentItem || null }, oldBuild: prev.build, oldValues: prev.values, state: "pending" };
+          const note = notes.get(a.key);
+          return { key: a.key, parentKey: a.data.parentItem || null, title: a.data.title || null, data: { md5: a.data.md5 || null, filename: a.data.filename || null, parentItem: a.data.parentItem || null }, oldBuild: prev.build, oldValues: prev.values, noteMd5: (note && note.md5) || null, state: "pending" };
         });
       } catch (e) {
         job.state = "failed";

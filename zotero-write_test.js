@@ -493,3 +493,22 @@ test("modifiedHtml: once, at the end of the first heading; a note without headin
   assert.equal(W.modifiedHtml("<h2>T [modified]</h2><p>a</p>"), "<h2>T [modified]</h2><p>a</p>");
   assert.equal(W.modifiedHtml('<div data-schema-version="9"><p>a</p></div>'), '<div data-schema-version="9"><p>[modified]</p><p>a</p></div>');
 });
+
+test("restoring an edited note under a new build: the marker names the new commit (matches the tags), restored once", async () => {
+  const api = mockZotero({ items: [attachment("AAAAAAAA")] });
+  const marker = { attachmentKey: "AAAAAAAA", md5: "0123456789abcdef0123456789abcdef", analysis: "a1b2c3d4" };
+  const content = { title: "Text layer check: repaired", lines: ["Pages 1–7: repaired.", "What to do: check quotes."] };
+  const { key } = await writer(api, { commit: "6ece29d", today: () => "2026-11-29" }).upsertNote(LIB, "PARENT01", marker, content);
+  api.store.get(key).data.note = zoteroEdited(api.store.get(key).data.note.replace("<p>What to do: check quotes.</p>\n", ""), "<p>My remark</p>");
+  const w2 = writer(api, { commit: "79c2a42", today: () => "2026-11-30" });
+  const r = await w2.upsertNote(LIB, "PARENT01", marker, content);
+  assert.deepEqual([r.action, r.restored], ["kept-edited", true]);
+  const note = api.store.get(key).data.note;
+  assert.equal(W.parseMarker(note).commit, "79c2a42");
+  assert.equal((note.match(/zotero-mcp:text-assessment/g) || []).length, 1, "one marker, no copy of the old one");
+  assert.match(note, /What to do: check quotes\./);
+  assert.match(note, /My remark/);
+  const before = api.log.length;
+  assert.equal((await w2.upsertNote(LIB, "PARENT01", marker, content)).restored, undefined);
+  assert.ok(!api.log.slice(before).some((x) => x.method !== "GET"));
+});

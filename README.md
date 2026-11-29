@@ -109,7 +109,12 @@ as a background job inside the MCP (one unit per PDF attachment):
   `assessment_job` shows progress, class distribution, time per PDF and peak
   memory, and can `resume` (also after a restart: the job is persisted in
   `CACHE_DIR/jobs`), `cancel` and `decide`. Attachments assessed by another
-  build wait for the user's decision (`keep` or `rerun`).
+  build wait for the user's decision (`keep` or `rerun`); on `rerun` the note
+  is updated first (its marker then names the new build), the tags last, so
+  note and tags never name different builds. Attachments this build already
+  assessed are skipped (`current`) unless the job is started with `recheck`
+  or the file changed since the MCP's note was written (its MD5 is in the
+  marker; PDFs without a finding have no note, there only `recheck` helps).
 - **Files:** read from Zotero's local storage (`ZOTERO_DATA_DIR/storage`) when
   they are there with Zotero's MD5, else downloaded — never from a cache.
 - **Analysis** in `ZOTERO_CONCURRENCY` worker threads (default 2, at most 4).

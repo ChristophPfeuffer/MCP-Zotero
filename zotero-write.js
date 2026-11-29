@@ -618,7 +618,11 @@ function createWriter({
         // the new text is the original (checked by its line hashes): rebuilt with the old marker
         const original = noteHtml({ ...m, commit: old.commit, analysis: old.analysis, checked: old.checked }, content);
         const diff = noteDiff(original, existing.data.note);
-        const restored = modifiedHtml(restoreNote(original, existing.data.note));
+        // restored against the original (old marker), then the marker brought
+        // to this run (commit, analysis) — else the note would name another
+        // build than the tags written next (noteMismatch)
+        const oldMarker = escapeHtml(markerLine({ ...m, commit: old.commit, analysis: old.analysis, checked: old.checked }, old.lines));
+        const restored = modifiedHtml(restoreNote(original, existing.data.note)).split(oldMarker).join(escapeHtml(markerLine(m, old.lines)));
         const write = !(sameContent(restored, existing.data.note) && isModified(existing.data.note));
         if (write && !(await patchNote(library, existing, restored, "restoring the edited assessment note"))) continue;
         return { action: "kept-edited", key: existing.key, diff, ...(write ? { restored: true } : {}) };

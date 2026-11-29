@@ -26,7 +26,7 @@ import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
 import { buildPdfDocument, buildHtmlDocument, buildIndexDocument, search as searchDocument, outline as outlineDocument, locateChapter, restrictDocument, pageNumberKind, pageNumberValue as pageNumberValueOf, pageRef, pageRangeRef, resolvePages, restrictToPositions, blockJson, textPlausibility, plausibilityNotes } from "./document.js";
 import { analysisFingerprint } from "./analysis-fingerprint.js";
-import { createWriter } from "./zotero-write.js";
+import { createWriter, parseMarker } from "./zotero-write.js";
 import { createJobManager } from "./jobs.js";
 import { buildInfo } from "./build-info.js";
 import { homedir } from "node:os";
@@ -3001,6 +3001,22 @@ async function assessmentAttachments({ library, itemKeys, collection, tag, all }
   return pdfs.filter((a) => keys.has(a.key) || parents.has(a.data.parentItem)).map((a) => ({ key: a.key, library, data: a.data }));
 }
 
+// The MCP's assessment notes of a library: attachment key → marker (from the
+// marker line; notes without it are skipped). One request per 100 notes.
+async function assessmentNoteMarkers(library) {
+  const type = normalizeType(library.type);
+  const out = new Map();
+  for (let start = 0; ; start += 100) {
+    const page = await singleFetch(type, library.id, `/items?itemType=note&format=json&limit=100&start=${start}`);
+    for (const n of page) {
+      const m = parseMarker(n.data && n.data.note);
+      if (m && !out.has(m.attachmentKey)) out.set(m.attachmentKey, m);
+    }
+    if (page.length < 100) break;
+  }
+  return out;
+}
+
 let jobManager = null;
 function jobs() {
   if (!jobManager) {
@@ -3009,6 +3025,7 @@ function jobs() {
       dir: CACHE_DIR,
       deps: {
         listAttachments: assessmentAttachments,
+        listNoteMarkers: assessmentNoteMarkers,
         getFile: assessmentFile,
         getIndex: async (att) => {
           const r = await resolveFullText(att.key, att.library.type, att.library.id);
@@ -3048,14 +3065,15 @@ defineTool(
       all: z.boolean().optional().describe("Every PDF attachment of the library."),
       dryRun: z.boolean().optional().describe("Analyse and report only, write nothing. Default: true."),
       concurrency: z.number().int().min(1).max(4).optional().describe("Worker threads (1–4). Default: ZOTERO_CONCURRENCY, else 2."),
+      recheck: z.boolean().optional().describe("Also assess attachments this build already assessed (skipped by default: same build, same result). Default: false."),
     },
   },
-  async ({ library_id, library_type, item_keys, collection, tag, all, dryRun, concurrency }) => {
+  async ({ library_id, library_type, item_keys, collection, tag, all, dryRun, concurrency, recheck }) => {
     const id = requireNonBlank(library_id, "library_id");
     if (!all && !(item_keys && item_keys.length) && !collection && !tag) throw new Error("Give item_keys, collection, tag or all: true.");
     const type = library_type || ((await inferType(id)) === "users" ? "user" : "group");
     const input = { library: { type, id }, itemKeys: item_keys, collection, tag, all: Boolean(all) };
-    return jsonResult(await jobs().start(input, { dryRun: dryRun !== false, concurrency }));
+    return jsonResult(await jobs().start(input, { dryRun: dryRun !== false, concurrency, recheck: Boolean(recheck) }));
   }
 );
 
