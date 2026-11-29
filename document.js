@@ -6,16 +6,27 @@
 // Pure logic only — no I/O, no pdf.js. The PDF and HTML readers in
 // pdf-engine.js produce the inputs; this file is what the tests exercise.
 //
-// Status of every delivered block/element:
-//   original      content AND its structure/boundaries come 1:1 from the source
-//                 (text as written, HTML headings/tables, embedded raster images)
-//   inferred      content from the source, structure derived from the layout
-//                 (paragraph joined across a column/page break, headings found by
-//                 font, table grid from aligned text, drawing area from lines),
-//                 or characters derived (text decoded from glyph ids, see
-//                 decodeShiftedFonts) — check against the evidence image
-//   unidentified  something non-textual with no interpretation (e.g. a page
-//                 without a text layer)
+// Two independent axes on every delivered block/element:
+//
+// status — structure and boundaries:
+//   original      structure/boundaries come 1:1 from the source (HTML headings
+//                 and tables, embedded raster images, a PDF paragraph on one
+//                 page and column)
+//   inferred      structure derived (paragraph joined across a column/page
+//                 break or, in Zotero's index, across line breaks; headings
+//                 found by font; table grid from aligned text; drawing area
+//                 from lines) — check against the evidence image
+//   unidentified  an element with no interpretation (e.g. a page without a
+//                 text layer); never used for text blocks
+//
+// textSource — where the characters come from (blocks, and elements with text):
+//   original      the source's own text (PDF text layer, HTML)
+//   ocr           a PDF's OCR text layer (invisible GlyphLessFont)
+//   repaired      decoded from glyph ids (decodeShiftedFonts)
+//   image-only    mostly undecodable characters: read it from the page image
+//   zotero-index  Zotero's plain-text index (how Zotero got it is unknown)
+// The PDF page classes (pageClasses) and the 'text:' tags use the same words,
+// except that a page whose text layer shows no finding is 'plausible'.
 //
 // Text normalization (applied silently, documented in the tool description):
 // spacing accents placed next to a letter by older TeX fonts are combined with
@@ -195,6 +206,7 @@ function layoutPage(runs, pageW, pageH, { position = 0, singleColumn = false } =
     }
     l.text = text.replace(/\s+/g, " ").trim();
     l.decoded = l.runs.some((r) => r.decoded); // text decoded from glyph ids (decodeShiftedFonts)
+    l.ocr = l.runs.some((r) => OCR_FONT.test(r.font || "")); // text from an OCR layer
     l.x0 = Math.min(...l.runs.map((r) => r.x));
     l.x1 = Math.max(...l.runs.map((r) => r.x + r.w));
     l.size = mode(l.runs.map((r) => r.size));
@@ -313,9 +325,8 @@ function markFullWidthRows(rs, pageW) {
   }
 }
 
-// Version of the layout/page-number analysis. Analysed documents are cached
-// on disk under this version: bump it whenever the analysis changes its result.
-const ANALYSIS_VERSION = 5;
+// What the analysis does is identified by its result, not by a number kept
+// by hand: see analysis-fingerprint.js and docs/analysis-versions.md.
 
 // Edge lines: the running heads/feet of a page, found by their position
 // relative to the text — not only by a narrow margin band (an ACM preprint's
@@ -496,7 +507,8 @@ function detectTables(page) {
         });
         const box = [Math.min(...group.map((l) => l.x0)), Math.min(...group.map((l) => l.bottom)), Math.max(...group.map((l) => l.x1)), Math.max(...group.map((l) => l.top))];
         for (const l of group) l.inElement = true;
-        tables.push({ kind: "table", position: page.position, box, rows, status: "inferred", how: "aligned text cells" });
+        const textSource = textSourceOf(rows.flat().join(" "), { decoded: group.some((l) => l.decoded), ocr: group.some((l) => l.ocr) });
+        tables.push({ kind: "table", position: page.position, box, rows, status: "inferred", how: "aligned text cells", textSource });
       }
     }
     i = j + 1;
@@ -608,6 +620,7 @@ function attachElements(page, graphics) {
         el.rows = rows;
         el.status = "inferred";
         el.how = "drawn grid with aligned text";
+        el.textSource = textSourceOf(rows.flat().join(" "), { decoded: runs.some((r) => r.decoded), ocr: runs.some((r) => OCR_FONT.test(r.font || "")) });
       } else {
         el.kind = "figure";
         el.status = "inferred";
@@ -615,7 +628,10 @@ function attachElements(page, graphics) {
       }
     }
     for (const l of textLines) l.inElement = true;
-    if (textLines.length && el.kind !== "table") el.textInside = textLines.map((l) => normalizeText(l.text));
+    if (textLines.length && el.kind !== "table") {
+      el.textInside = textLines.map((l) => normalizeText(l.text));
+      el.textSource = textSourceOf(el.textInside.join(" "), { decoded: textLines.some((l) => l.decoded), ocr: textLines.some((l) => l.ocr) });
+    }
     elements.push(el);
   }
   return elements;
@@ -698,8 +714,9 @@ function blocksFromPages(pages) {
         if (last && last.kind === "heading" && prev && prev.position === line.position && prev.bottom - line.top < line.size * 0.6 && !prev.inElement) {
           last.text = normalizeText(`${last.text} ${line.text}`);
           if (line.decoded) last._decoded = true;
+          if (line.ocr) last._ocr = true;
         } else {
-          blocks.push({ kind: "heading", level: headingLevel(line, page.bodySize), text: normalizeText(line.text), position: page.position, status: "inferred", _strong: headingCue.strong, _decoded: line.decoded });
+          blocks.push({ kind: "heading", level: headingLevel(line, page.bodySize), text: normalizeText(line.text), position: page.position, status: "inferred", _strong: headingCue.strong, _decoded: line.decoded, _ocr: line.ocr });
         }
         prev = line;
         continue;
@@ -717,6 +734,7 @@ function blocksFromPages(pages) {
           if (line.position !== (cur.endPosition ?? cur.position)) (cur.breaks ||= []).push({ at: cur.lines.length, position: line.position });
           cur.lines.push(line.text);
           if (line.decoded) cur._decoded = true;
+          if (line.ocr) cur._ocr = true;
           cur.status = "inferred";
           if (line.position !== cur.position) cur.endPosition = line.position;
           cur.joined = cur.endPosition !== undefined ? "across pages" : "across columns";
@@ -724,17 +742,18 @@ function blocksFromPages(pages) {
           continue;
         }
         flush();
-        cur = { kind: "paragraph", lines: [line.text], position: page.position, column: page.twoColumns ? line.column : undefined, status: "original", _decoded: line.decoded };
+        cur = { kind: "paragraph", lines: [line.text], position: page.position, column: page.twoColumns ? line.column : undefined, status: "original", _decoded: line.decoded, _ocr: line.ocr };
       } else {
         cur.lines.push(line.text);
         if (line.decoded) cur._decoded = true;
+        if (line.ocr) cur._ocr = true;
       }
       prev = line;
     }
     // footnotes of this page as their own blocks (paragraph flow continues)
     for (const f of page.footnotes) {
       if (f.furniture || f.inElement) continue;
-      blocks.push({ kind: "footnote", text: normalizeText(f.text), position: page.position, status: "original", _pending: true, _decoded: f.decoded });
+      blocks.push({ kind: "footnote", text: normalizeText(f.text), position: page.position, status: "original", _pending: true, _decoded: f.decoded, _ocr: f.ocr });
     }
   }
   flush();
@@ -907,14 +926,28 @@ function undecodableShare(text) {
   return core ? bad / core : 0;
 }
 
+// Where a text's characters come from (see the header): mostly undecodable →
+// 'image-only'; else OCR before repaired before original. The same order
+// ranks the page classes.
+function textSourceOf(text, { decoded = false, ocr = false } = {}) {
+  if (undecodableShare(text) >= UNDECODABLE_SHARE) return "image-only";
+  if (ocr) return "ocr";
+  if (decoded) return "repaired";
+  return "original";
+}
+
 // Per raw page (pdf.js runs): how many non-space characters, how many of them
-// undecodable (and how many of those from Type 3 fonts), how many in an OCR font.
+// undecodable (and how many of those from Type 3 fonts), how many in an OCR
+// font, how many decoded from glyph ids and how many of those could not be
+// decoded (U+FFFD from decodeGlyphIds).
 function pageTextQuality(runs) {
   let chars = 0;
   let core = 0;
   let undecodable = 0;
   let type3 = 0;
   let ocr = 0;
+  let decoded = 0;
+  let unrepaired = 0;
   for (const r of runs || []) {
     if (typeof r.str !== "string") continue;
     const ocrFont = OCR_FONT.test(r.font || "");
@@ -925,11 +958,16 @@ function pageTextQuality(runs) {
         undecodable++;
         if (r.type3) type3++;
         if (ocrFont) ocr++;
+        if (r.decoded) {
+          decoded++;
+          if (ch === "\ufffd") unrepaired++;
+        }
         continue;
       }
       if (/\s/u.test(ch)) continue;
       chars++;
       if (ocrFont) ocr++;
+      if (r.decoded) decoded++;
       if (CORE_CHAR.test(ch)) core++;
     }
   }
@@ -939,6 +977,8 @@ function pageTextQuality(runs) {
     undecodable,
     type3,
     ocr,
+    decoded,
+    unrepaired,
     unusable: chars >= QUALITY_MIN_CHARS && undecodable >= core * UNDECODABLE_SHARE,
     fromOcr: chars >= QUALITY_MIN_CHARS && ocr >= chars * 0.5,
   };
@@ -984,6 +1024,23 @@ function textPlausibility(text) {
     fewLetters: chars >= PLAUSIBLE_MIN_CHARS && letterShare < PLAUSIBLE_LETTER_SHARE,
     substituted: words.length >= PLAUSIBLE_MIN_WORDS && stopwordShare < PLAUSIBLE_STOPWORD_SHARE,
   };
+}
+
+// Verdict on a whole text from textPlausibility: 'plausible', 'implausible'
+// (with why) or 'not judged' (too little text for either test).
+function plausibilityVerdict(pl) {
+  const shares = { letterShare: pl.letterShare, stopwordShare: pl.stopwordShare, words: pl.words };
+  if (pl.fewLetters) return { verdict: "implausible", why: "few letters", ...shares };
+  if (pl.substituted) return { verdict: "implausible", why: "no function words", ...shares };
+  if (pl.words < PLAUSIBLE_MIN_WORDS && pl.chars < PLAUSIBLE_MIN_CHARS) return { verdict: "not judged", why: "too little text", ...shares };
+  return { verdict: "plausible", ...shares };
+}
+
+// Zotero's index of an attachment, judged by the same whole-text test:
+// 'missing' when there is no index text at all. Pure — the caller fetches it.
+function indexAssessment(content) {
+  if (!String(content || "").trim()) return { verdict: "missing" };
+  return plausibilityVerdict(textPlausibility(content));
 }
 
 const pct = (x) => `${Math.round(x * 1000) / 10}%`;
@@ -1035,7 +1092,7 @@ function pdfTextQuality(quality, blocks) {
   const all = unusable.reduce((n, i) => n + quality[i].core, 0);
   const type3 = unusable.reduce((n, i) => n + quality[i].type3, 0);
   const fromType3 = bad > 0 && type3 >= bad * 0.5;
-  const usableText = blocks.filter((b) => b.status !== "unidentified").map((b) => b.text).join("\n");
+  const usableText = blocks.filter((b) => b.textSource !== "image-only").map((b) => b.text).join("\n");
   const pl = textPlausibility(usableText);
   const notes = [];
   if (unusable.length) {
@@ -1043,17 +1100,17 @@ function pdfTextQuality(quality, blocks) {
       `⚠️ No usable text layer on ${unusable.length} of ${quality.length} pages of the file (${positionRanges(unusable)}): ` +
         `${pct(bad / all)} of their letters and digits are control codes — the PDF's ${fromType3 ? "Type 3 fonts carry" : "fonts carry"} ` +
         `no Unicode mapping. This is a defect of the PDF itself, not of the analysis (every extractor reads the same codes). ` +
-        `Blocks whose text is mostly control codes have status 'unidentified'; read those pages with get_document_element (page image). ` +
+        `Blocks whose text is mostly control codes have textSource 'image-only'; read those pages with get_document_element (page image). ` +
         `Fix: repair the fonts' ToUnicode mapping or OCR the file.`
     );
   }
   const unusableSet = new Set(unusable);
-  const strays = blocks.filter((b) => b.status === "unidentified" && !unusableSet.has(b.position));
+  const strays = blocks.filter((b) => b.textSource === "image-only" && !unusableSet.has(b.position));
   if (strays.length) {
     notes.push(
       `ℹ️ ${strays.length} ${unusable.length ? "further " : ""}block${strays.length === 1 ? "" : "s"} (${new Set(strays.map((b) => b.position)).size === 1 ? "page" : "pages"} ${positionRanges(strays.map((b) => b.position))} of the file) ` +
         `consist${strays.length === 1 ? "s" : ""} mostly of undecodable characters (control codes or U+FFFD, e.g. a symbol font without Unicode mapping) ` +
-        `and ${strays.length === 1 ? "has" : "have"} status 'unidentified' — check against the page image (get_document_element).`
+        `and ${strays.length === 1 ? "has" : "have"} textSource 'image-only' — check against the page image (get_document_element).`
     );
   }
   notes.push(...plausibilityNotes(pl, { where: unusable.length ? "The rest of the text layer" : "The text layer", index: false }));
@@ -1071,6 +1128,7 @@ function pdfTextQuality(quality, blocks) {
     letterShare: pl.letterShare,
     stopwordShare: pl.stopwordShare,
     substituted: pl.substituted,
+    verdict: plausibilityVerdict(pl),
     notes,
   };
 }
@@ -1179,9 +1237,114 @@ function decodedFontsNote(dec) {
     `ℹ️ ${names.length === 1 ? "One font" : `${names.length} fonts`} (${names.join(", ")}) carry no Unicode mapping: the PDF gives only glyph ids. ` +
     `They follow TrueType's standard glyph order and were decoded for printable ASCII (glyph id + 29) — common function words ` +
     `${pct(dec.before)} before, ${pct(dec.after)} after. Other glyphs of these fonts (dashes, quotation marks, accented letters, ligatures) ` +
-    `can't be decoded this way and appear as U+FFFD; an "=" can't be told from a space. Blocks with decoded text have status 'inferred' — ` +
+    `can't be decoded this way and appear as U+FFFD; an "=" can't be told from a space. Blocks with decoded text have textSource 'repaired' — ` +
     `check a quote against the page image (get_document_element). The PDF itself is unchanged; the lasting fix is a ToUnicode mapping for these fonts.`
   );
+}
+
+// ---------------------------------------------------------------------------
+// Page classes: what the text layer of each page is
+// ---------------------------------------------------------------------------
+//
+// plausible   original text layer without a finding (plausible, not proven
+//             correct: that needs the page image)
+// ocr         most characters in an OCR font
+// repaired    characters decoded from glyph ids; 'unrepaired' counts the
+//             glyphs that stayed U+FFFD (an "=" read as a space is not
+//             countable — a known residual risk)
+// image-only  the text layer is unusable (mostly control codes), or the page
+//             has almost no text but an image that fills it: read it from
+//             the image
+// null        not judged: almost no text and no image that fills the page
+//             (blank page, separator, figure made of drawn lines)
+// "Almost no text" counts the text without running heads/feet and page
+// numbers (markFurniture): a scan without OCR that carries only a running head
+// in its text layer is still image-only. "Fills the page" means: covers the
+// document's type area (where its body text sits on the other pages) — an
+// image over half the page could leave the other half for text. Without any
+// page of body text (a fully scanned file), the image must be page-sized.
+// Ranked image-only > ocr > repaired > plausible; a page that qualifies for
+// several gets the worst. Substitution (wrong but printable letters) is never
+// judged per page — see documentAssessment.
+
+const PAGE_CLASSES = ["plausible", "repaired", "ocr", "image-only"]; // best → worst
+const TYPE_AREA_COVERAGE = 0.9; // share of the type area an image must cover on a page without text (to be calibrated)
+
+// Share of `area` ([x0, y0, x1, y1]) that `box` covers (0..1).
+function areaCoverage(box, area) {
+  const w = Math.max(0, Math.min(box[2], area[2]) - Math.max(box[0], area[0]));
+  const h = Math.max(0, Math.min(box[3], area[3]) - Math.max(box[1], area[1]));
+  const size = (area[2] - area[0]) * (area[3] - area[1]);
+  return size > 0 ? (w * h) / size : 0;
+}
+
+// Non-space characters of a laid-out page without running heads/feet and
+// page numbers.
+function bodyChars(page) {
+  return [...page.lines, ...page.footnotes].filter((l) => !l.furniture).reduce((n, l) => n + l.text.replace(/\s/gu, "").length, 0);
+}
+
+// The document's type area: median edges of the body text over the pages
+// that have body text. null without such a page.
+function typeArea(pages) {
+  const boxes = [];
+  for (const p of pages) {
+    const ls = [...p.lines, ...p.footnotes].filter((l) => !l.furniture);
+    if (bodyChars(p) < QUALITY_MIN_CHARS) continue;
+    boxes.push([Math.min(...ls.map((l) => l.x0)), Math.min(...ls.map((l) => l.bottom)), Math.max(...ls.map((l) => l.x1)), Math.max(...ls.map((l) => l.top))]);
+  }
+  if (!boxes.length) return null;
+  const median = (xs) => {
+    const s = [...xs].sort((a, b) => a - b);
+    return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+  };
+  return [0, 1, 2, 3].map((k) => median(boxes.map((b) => b[k])));
+}
+
+// raw: the reader's page; q: pageTextQuality; body: characters without
+// running heads/feet (default: all); area: the document's type area (null:
+// page-sized images only).
+function pageClass(raw, q, { body = q.chars, area = null } = {}) {
+  const out = { position: raw.position, class: null, chars: q.chars };
+  if (body < QUALITY_MIN_CHARS) {
+    const fills = (g) => (area ? areaCoverage(g.box, area) >= TYPE_AREA_COVERAGE : pageCoverage(g.box, raw.pageW, raw.pageH) >= PAGE_SIZED);
+    if ((raw.graphics || []).some((g) => g.kind === "image" && fills(g))) {
+      out.class = "image-only";
+      out.why = "almost no text, image fills the page";
+    }
+    return out;
+  }
+  if (q.unusable) {
+    out.class = "image-only";
+    out.why = "mostly undecodable characters";
+  } else if (q.fromOcr) out.class = "ocr";
+  else if (q.decoded > 0) out.class = "repaired";
+  else out.class = "plausible";
+  if (q.decoded > 0) out.unrepaired = q.unrepaired;
+  return out;
+}
+
+// Derived from the pages only: page ranges per class (counted from 1), the
+// pages not judged, characters not repaired, blocks of unreadable text on
+// pages that are otherwise readable, and the worst class.
+function summarizePages(classes, blocks) {
+  const byClass = {};
+  const unjudged = [];
+  for (const c of classes) {
+    if (c.class) (byClass[c.class] ||= []).push(c.position);
+    else unjudged.push(c.position);
+  }
+  const range = (ps) => ({ count: ps.length, ranges: positionRanges(ps, Infinity) });
+  const imageOnly = new Set(byClass["image-only"] || []);
+  const strays = blocks.filter((b) => b.textSource === "image-only" && !imageOnly.has(b.position)).map((b) => b.position);
+  const worst = PAGE_CLASSES.filter((k) => byClass[k]).pop() || null;
+  return {
+    classes: Object.fromEntries(PAGE_CLASSES.filter((k) => byClass[k]).map((k) => [k, range(byClass[k])])),
+    unjudged: range(unjudged),
+    unrepairedChars: classes.reduce((n, c) => n + (c.unrepaired || 0), 0),
+    unreadableBlocks: { count: strays.length, ranges: positionRanges(strays, Infinity) },
+    worst,
+  };
 }
 
 function buildPdfDocument(rawPages, { tagged = false, pageLabels = null } = {}) {
@@ -1202,16 +1365,17 @@ function buildPdfDocument(rawPages, { tagged = false, pageLabels = null } = {}) 
     elements.push(...els);
   });
   const blocks = assignHeadingLevels(blocksFromPages(pages));
-  // blocks whose own text is mostly control characters are not the
-  // document's text — 'unidentified', to be read from the page image. Judged
-  // per block, not per page: a page can mix readable paragraphs with an
-  // embedded garbled example (seen in a German textbook).
+  // Where each block's characters come from. Blocks whose own text is mostly
+  // control characters are not the document's text — 'image-only', to be read
+  // from the page image. Judged per block, not per page: a page can mix
+  // readable paragraphs with an embedded garbled example (seen in a German
+  // textbook). Decoded or OCR text is marked as such; the block's status
+  // stays about its structure only.
   const unusable = new Set(quality.map((q, i) => (q.unusable ? pages[i].position : -1)).filter((p) => p >= 0));
-  for (const b of blocks) if (undecodableShare(b.text) >= UNDECODABLE_SHARE) b.status = "unidentified";
-  // text decoded from glyph ids: content from the source, characters derived
   for (const b of blocks) {
-    if (b._decoded && b.status === "original") b.status = "inferred";
+    b.textSource = textSourceOf(b.text, { decoded: b._decoded, ocr: b._ocr });
     delete b._decoded;
+    delete b._ocr;
   }
   const doc = finalize({ source: "file-pdf", readingOrder: "layout", tagged, pages: pages.length, blocks, elements, twoColumnPages: pages.filter((p) => p.twoColumns).map((p) => p.position) });
   doc.textRuns = rawPages.reduce((n, p) => n + (p.runs || []).filter((r) => typeof r.str === "string" && r.str.trim()).length, 0);
@@ -1219,7 +1383,15 @@ function buildPdfDocument(rawPages, { tagged = false, pageLabels = null } = {}) 
   doc.qualityNotes = decodedFonts ? [decodedFontsNote(decodedFonts), ...tq.notes] : tq.notes;
   delete tq.notes;
   if (decodedFonts) tq.decodedFonts = decodedFonts.fonts;
+  const verdict = tq.verdict;
+  delete tq.verdict;
   doc.textQuality = tq;
+  const area = typeArea(pages);
+  doc.pageClasses = rawPages.map((p, i) => pageClass(p, quality[i], { body: bodyChars(pages[i]), area }));
+  doc.pageSummary = summarizePages(doc.pageClasses, blocks);
+  // judged on the whole text only, so not derivable from the pages; the
+  // verdict on Zotero's index (indexAssessment) is added by the caller
+  doc.documentAssessment = { text: verdict, index: null };
   doc.diagnostics = layoutDiagnostics(pages, elements, doc, unusable);
   const chosen = choosePageLabels(pageLabels, printedPageLabels(pages), pages.length);
   doc.pageLabels = chosen ? chosen.labels : null;
@@ -1682,7 +1854,7 @@ function buildHtmlDocument(tree) {
     if (SKIP_TAGS.has(tag)) return;
     if (/^h[1-6]$/.test(tag)) {
       const text = normalizeText(textOf(node).replace(/\s+/g, " ").trim());
-      if (text) blocks.push({ kind: "heading", level: Number(tag[1]), text, status: "original" });
+      if (text) blocks.push({ kind: "heading", level: Number(tag[1]), text, status: "original", textSource: "original" });
       return;
     }
     if (tag === "table") {
@@ -1696,7 +1868,7 @@ function buildHtmlDocument(tree) {
       };
       collect(node);
       const capNode = (node.childNodes || []).find((c) => c.nodeName === "caption");
-      const el = { kind: "table", rows, status: "original", how: "HTML <table>" };
+      const el = { kind: "table", rows, status: "original", how: "HTML <table>", textSource: "original" };
       if (capNode) el.caption = normalizeText(textOf(capNode).replace(/\s+/g, " ").trim());
       if (rows.length) elements.push(el);
       blocks.push({ kind: "element-ref", element: elements.length - 1 });
@@ -1709,7 +1881,7 @@ function buildHtmlDocument(tree) {
     }
     if (BLOCK_TAGS.has(tag)) {
       const text = normalizeText(textOf(node).replace(/\s+/g, " ").trim());
-      if (text) blocks.push({ kind: "paragraph", text, status: "original" });
+      if (text) blocks.push({ kind: "paragraph", text, status: "original", textSource: "original" });
       return;
     }
     for (const c of node.childNodes || []) walk(c);
@@ -1745,9 +1917,11 @@ function buildIndexDocument(content) {
       }
       if (cur && !TERMINAL.test(cur.text) && /^\p{Ll}/u.test(line)) {
         cur.text = `${cur.text} ${line}`;
+        cur.status = "inferred";
+        cur.joined = "across lines";
       } else {
         if (cur) blocks.push(cur);
-        cur = { kind: "paragraph", text: line, status: "original" };
+        cur = { kind: "paragraph", text: line, status: "original", textSource: "zotero-index" };
         if (pageTexts.length > 1) cur.position = i;
       }
     }
@@ -1769,6 +1943,7 @@ function finalize(doc) {
 
 function blockJson(b) {
   const out = { id: b.id, kind: b.kind, text: b.text, status: b.status };
+  if (b.textSource) out.textSource = b.textSource;
   if (b.level) out.level = b.level;
   if (b.position !== undefined) out.position = b.position;
   if (b.endPosition !== undefined) out.endPosition = b.endPosition;
@@ -1868,6 +2043,7 @@ function outline(doc) {
     if (b.kind !== "heading") return;
     const next = doc.blocks.slice(i + 1).find((x) => x.kind === "paragraph");
     const item = { id: b.id, level: b.level, text: b.text, status: b.status };
+    if (b.textSource) item.textSource = b.textSource;
     if (b.position !== undefined) item.position = b.position;
     if (next) item.firstSentence = (next.text.match(/^.{20,}?[.!?](\s|$)/) || [next.text.slice(0, 160)])[0].trim().slice(0, 200);
     items.push(item);
@@ -1881,6 +2057,7 @@ function outline(doc) {
 
 function elementSummary(e) {
   const out = { id: e.id, kind: e.kind, status: e.status };
+  if (e.textSource) out.textSource = e.textSource;
   if (e.position !== undefined) out.position = e.position;
   if (e.caption) out.caption = e.caption;
   if (e.rows) out.size = `${e.rows.length}x${Math.max(...e.rows.map((r) => r.length))}`;
@@ -1915,9 +2092,13 @@ export {
   decodeGlyphIds,
   decodeShiftedFonts,
   textPlausibility,
+  plausibilityVerdict,
+  indexAssessment,
+  textSourceOf,
+  pageClass,
+  summarizePages,
   plausibilityNotes,
   positionRanges,
-  ANALYSIS_VERSION,
   toRoman,
   pageRef,
   pageRangeRef,

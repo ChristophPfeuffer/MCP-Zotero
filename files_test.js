@@ -488,8 +488,9 @@ test("real pdf.js: a sentence running over a page break is one paragraph cited a
   await E.closePdf(r.handle);
 });
 
-test("real pdf.js: the analysed document is kept on disk as <md5>.v<N>.json and used after a restart; the PDF can still be rendered", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
-  const { ANALYSIS_VERSION } = await import("./document.js");
+test("real pdf.js: the analysed document is kept on disk as <md5>.a<fingerprint>.json and used after a restart; the PDF can still be rendered", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+  const { analysisFingerprint } = await import("./analysis-fingerprint.js");
+  const fp = await analysisFingerprint();
   const pdf = makePagedPdf(["1", "2", "3"]);
   const md5 = createHash("md5").update(pdf).digest("hex");
   const dir = mkdtempSync(join(tmpdir(), "zcache-"));
@@ -503,7 +504,7 @@ test("real pdf.js: the analysed document is kept on disk as <md5>.v<N>.json and 
   const first = await freshImport(env);
   const a = await first.loadDocument("ATT1", "group", "9");
   assert.deepEqual(a.doc.pageLabels, ["1", "2", "3"]);
-  const file = join(dir, `${md5}.v${ANALYSIS_VERSION}.json`);
+  const file = join(dir, `${md5}.a${fp}.json`);
   assert.ok(existsSync(file), "analysis written next to the PDF");
   assert.equal(readFileSync(file, "utf8"), JSON.stringify(a.doc), "the whole document, unchanged");
   await E.closePdf(a.handle);
@@ -570,8 +571,9 @@ test("real pdf.js: a Type 3 font without Unicode mapping → runs marked type3, 
   const doc = buildPdfDocument(r.pages);
   assert.deepEqual(doc.textQuality.unusablePages, [0]);
   assert.equal(doc.textQuality.type3, true);
-  assert.ok(doc.blocks.filter((b) => b.position === 0).every((b) => b.status === "unidentified"));
-  assert.ok(doc.blocks.filter((b) => b.position === 1).every((b) => b.status !== "unidentified"));
+  assert.ok(doc.blocks.filter((b) => b.position === 0).every((b) => b.textSource === "image-only"));
+  assert.ok(doc.blocks.filter((b) => b.position === 1).every((b) => b.textSource === "original"));
+  assert.deepEqual(doc.pageClasses.map((c) => c.class), ["image-only", "plausible"]);
   assert.match(doc.qualityNotes[0], /No usable text layer on 1 of 2 pages of the file \(1\).*Type 3 fonts carry no Unicode mapping/);
   await E.closePdf(r.handle);
 });

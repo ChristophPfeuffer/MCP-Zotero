@@ -614,15 +614,16 @@ test("pageTextQuality: control characters make a page unusable, Type 3 counted; 
   assert.equal(D.pageTextQuality(textPage(0, [ENGLISH_LINE], "GlyphLessFont").runs).fromOcr, true);
 });
 
-test("buildPdfDocument: an undecodable page → blocks 'unidentified', no columns/tables, one note naming the PDF and Type 3 fonts", () => {
+test("buildPdfDocument: an undecodable page → blocks textSource 'image-only', no columns/tables, one note naming the PDF and Type 3 fonts", () => {
   const good = textPage(0, Array(20).fill(ENGLISH_LINE));
   const doc = D.buildPdfDocument([good, garbledPage(1)]);
   assert.deepEqual(doc.twoColumnPages, []);
   assert.equal(doc.elements.filter((e) => e.kind === "table").length, 0);
   const onBad = doc.blocks.filter((b) => b.position === 1);
   assert.ok(onBad.length > 0);
-  assert.ok(onBad.every((b) => b.status === "unidentified"));
-  assert.ok(doc.blocks.filter((b) => b.position === 0).every((b) => b.status !== "unidentified"));
+  assert.ok(onBad.every((b) => b.textSource === "image-only"));
+  assert.ok(onBad.every((b) => b.status !== "unidentified"), "status is about structure only");
+  assert.ok(doc.blocks.filter((b) => b.position === 0).every((b) => b.textSource === "original"));
   assert.deepEqual(doc.textQuality.unusablePages, [1]);
   assert.equal(doc.textQuality.type3, true);
   assert.equal(doc.qualityNotes.length, 1);
@@ -640,7 +641,7 @@ test("buildPdfDocument: normal text gives no quality note; substituted character
   const shifted = D.buildPdfDocument([textPage(0, lines.map(shift3)), textPage(1, lines.map(shift3))]);
   assert.equal(shifted.qualityNotes.length, 1);
   assert.match(shifted.qualityNotes[0], /The text layer doesn't read as natural language/);
-  assert.ok(shifted.blocks.every((b) => b.status !== "unidentified"), "substitution is judged for the whole text only");
+  assert.ok(shifted.blocks.every((b) => b.textSource === "original"), "substitution is judged for the whole text only");
   const ocr = D.buildPdfDocument([textPage(0, lines, "GlyphLessFont"), textPage(1, lines)]);
   assert.equal(ocr.qualityNotes.length, 1);
   assert.match(ocr.qualityNotes[0], /text of 1 of 2 pages comes from OCR .*pages 1\)/);
@@ -677,8 +678,8 @@ test("buildPdfDocument: a page mixing readable paragraphs with a garbled example
   assert.deepEqual(doc.textQuality.unusablePages, [0]);
   const readable = doc.blocks.filter((b) => b.text.includes("present volume"));
   const garbled = doc.blocks.filter((b) => b.text.includes("\u001d"));
-  assert.ok(readable.length && readable.every((b) => b.status !== "unidentified"));
-  assert.ok(garbled.length && garbled.every((b) => b.status === "unidentified"));
+  assert.ok(readable.length && readable.every((b) => b.textSource === "original"));
+  assert.ok(garbled.length && garbled.every((b) => b.textSource === "image-only"));
   assert.equal(doc.textQuality.type3, false);
   assert.match(doc.qualityNotes[0], /the PDF's fonts carry no Unicode mapping/);
 });
@@ -689,17 +690,19 @@ test("a garbled table of contents with dot leaders is still undecodable (punctua
   for (let i = 0; i < 20; i++) runs.push({ str: toc, x: 60, y: 600 - i * 20, w: 320, size: 10, font: "Type3", type3: true });
   const doc = D.buildPdfDocument([{ position: 0, pageW: 440, pageH: 666, graphics: [], runs }]);
   assert.deepEqual(doc.textQuality.unusablePages, [0]);
-  assert.ok(doc.blocks.length > 0 && doc.blocks.every((b) => b.status === "unidentified"));
+  assert.ok(doc.blocks.length > 0 && doc.blocks.every((b) => b.textSource === "image-only"));
 });
 
-test("a stray undecodable block on an otherwise readable page is 'unidentified' and named in one note", () => {
+test("a stray undecodable block on an otherwise readable page is 'image-only', named in one note and counted in pageSummary", () => {
   const runs = Array(20).fill(0).map((_, i) => ({ str: ENGLISH_LINE, x: 60, y: 600 - i * 13, w: 320, size: 10, font: "Times" }));
   runs.push({ str: "\u0000 \u0001", x: 60, y: 200, w: 20, size: 10, font: "Symbol" });
   const doc = D.buildPdfDocument([{ position: 0, pageW: 440, pageH: 666, graphics: [], runs }, textPage(1, [ENGLISH_LINE])]);
   assert.deepEqual(doc.textQuality.unusablePages, []);
-  assert.equal(doc.blocks.filter((b) => b.status === "unidentified").length, 1);
+  assert.equal(doc.blocks.filter((b) => b.textSource === "image-only").length, 1);
   assert.equal(doc.qualityNotes.length, 1);
   assert.match(doc.qualityNotes[0], /^ℹ️ 1 block \(page 1 of the file\) consists mostly of undecodable characters/);
+  assert.equal(doc.pageClasses[0].class, "plausible", "the page stays plausible");
+  assert.deepEqual(doc.pageSummary.unreadableBlocks, { count: 1, ranges: "1" });
 });
 
 // --- column detection on fragmented runs (dvips → Distiller places every word separately) ---
@@ -796,7 +799,7 @@ test("decodeGlyphIds: glyph ids 3–97 become printable ASCII, other ids U+FFFD,
   assert.equal(D.decodeGlyphIds(String.fromCharCode(177) + "瀤"), "��", "above glyph 97 nothing is guessed");
 });
 
-test("buildPdfDocument decodes fonts that give only glyph ids; normal fonts stay; blocks inferred; noted", () => {
+test("buildPdfDocument decodes fonts that give only glyph ids; normal fonts stay; blocks 'repaired'; pages counted; noted", () => {
   const doc = D.buildPdfDocument([shiftedPage(0), shiftedPage(1)]);
   assert.deepEqual(doc.textQuality.decodedFonts.sort(), ["PDKADC+TimesNewRomanPS-BoldMT", "PDKAEE+TimesNewRomanPSMT"]);
   const text = doc.blocks.map((b) => b.text).join("\n");
@@ -804,7 +807,13 @@ test("buildPdfDocument decodes fonts that give only glyph ids; normal fonts stay
   assert.ok(text.includes("interaction mechanism between the various systems"));
   assert.ok(text.includes("2.1 Introduction to UAF, pp. 753�768"), "en dash (glyph 177) not guessed");
   assert.equal(D.search(doc, ["whole life cycle"]).totalHits > 0, true, "phrase search works on decoded text");
-  for (const b of doc.blocks.filter((x) => /digital twin|Introduction/i.test(x.text))) assert.notEqual(b.status, "original", b.text.slice(0, 40));
+  for (const b of doc.blocks.filter((x) => /digital twin|Introduction/i.test(x.text))) assert.equal(b.textSource, "repaired", b.text.slice(0, 40));
+  assert.ok(doc.blocks.some((b) => b.textSource === "repaired" && b.status === "original"), "decoding no longer touches the structural status");
+  assert.ok(doc.pageClasses.every((c) => c.class === "repaired"));
+  assert.ok(doc.pageClasses.every((c) => c.unrepaired >= 1), "the en dash stays U+FFFD and is counted per page");
+  assert.equal(doc.pageSummary.unrepairedChars, doc.pageClasses.reduce((n, c) => n + c.unrepaired, 0));
+  assert.equal(doc.pageSummary.worst, "repaired");
+  assert.equal(D.blockJson(doc.blocks[0]).textSource, doc.blocks[0].textSource, "textSource is delivered");
   assert.ok(doc.qualityNotes.some((n) => n.includes("glyph ids") && n.includes("TimesNewRomanPSMT") && !n.includes("PDKAEE+")), doc.qualityNotes.join("\n"));
   assert.ok(!doc.qualityNotes.some((n) => n.includes("doesn't read as natural language")), "no 'garbled' warning after the repair");
 });
@@ -830,4 +839,108 @@ test("decodeShiftedFonts needs clear evidence: too little text is not decoded", 
   const page = { position: 0, pageW: 600, pageH: 800, graphics: [], runs: [run(glyphIds("Digital Twin Workshop Architecture"), 60, 760, 400, 16, "X+TimesNewRomanPS-BoldMT")] };
   assert.equal(D.decodeShiftedFonts([page]), null, "a lone title can't prove the font is shifted");
   assert.equal(page.runs[0].str, glyphIds("Digital Twin Workshop Architecture"));
+});
+
+// --- page classes, page summary, document assessment, textSource ---
+
+test("pageClass: plausible, ocr, repaired, image-only; the worst wins when a page qualifies for several", () => {
+  const lines = Array(20).fill(ENGLISH_LINE);
+  const q = (page) => D.pageTextQuality(page.runs);
+  const plain = textPage(0, lines);
+  assert.equal(D.pageClass(plain, q(plain)).class, "plausible");
+  const ocr = textPage(0, lines, "GlyphLessFont");
+  assert.equal(D.pageClass(ocr, q(ocr)).class, "ocr");
+  const decoded = textPage(0, lines, "Times", { decoded: true });
+  assert.equal(D.pageClass(decoded, q(decoded)).class, "repaired");
+  assert.equal(D.pageClass(decoded, q(decoded)).unrepaired, 0);
+  // an OCR layer that is itself control codes: unusable and OCR at once
+  const garbledOcr = textPage(0, Array(30).fill(GARBLED), "GlyphLessFont");
+  assert.equal(q(garbledOcr).fromOcr, true);
+  assert.deepEqual(D.pageClass(garbledOcr, q(garbledOcr)), { position: 0, class: "image-only", chars: q(garbledOcr).chars, why: "mostly undecodable characters" });
+  // decoded text whose glyphs mostly stayed U+FFFD
+  const lost = textPage(0, Array(30).fill("��� ab"), "Times", { decoded: true });
+  const c = D.pageClass(lost, q(lost));
+  assert.equal(c.class, "image-only");
+  assert.equal(c.unrepaired, 90);
+});
+
+test("pageClass: a page with almost no text is image-only with a page-sized image, else not judged", () => {
+  const short = (graphics) => ({ position: 3, pageW: 440, pageH: 666, graphics, runs: [{ str: "Figure 3.", x: 60, y: 60, w: 40, size: 10, font: "Times" }] });
+  const scan = short([{ kind: "image", box: [0, 0, 440, 666] }]);
+  assert.deepEqual(D.pageClass(scan, D.pageTextQuality(scan.runs)), { position: 3, class: "image-only", chars: 8, why: "almost no text, image fills the page" });
+  const small = short([{ kind: "image", box: [60, 500, 160, 600] }]);
+  assert.equal(D.pageClass(small, D.pageTextQuality(small.runs)).class, null);
+  const drawing = short([{ kind: "drawing", box: [0, 0, 440, 666] }]);
+  assert.equal(D.pageClass(drawing, D.pageTextQuality(drawing.runs)).class, null, "drawn lines are not an image of text");
+  const blank = short([]);
+  assert.equal(D.pageClass(blank, D.pageTextQuality(blank.runs)).class, null);
+});
+
+test("buildPdfDocument: pageSummary gives ranges per class, the unjudged pages and the worst class", () => {
+  const lines = Array(20).fill(ENGLISH_LINE);
+  const blank = { position: 3, pageW: 440, pageH: 666, graphics: [], runs: [] };
+  const scan = { position: 4, pageW: 440, pageH: 666, graphics: [{ kind: "image", box: [0, 0, 440, 666] }], runs: [] };
+  const doc = D.buildPdfDocument([textPage(0, lines), textPage(1, lines), textPage(2, lines, "GlyphLessFont"), blank, scan]);
+  assert.deepEqual(doc.pageClasses.map((c) => c.class), ["plausible", "plausible", "ocr", null, "image-only"]);
+  assert.deepEqual(doc.pageSummary.classes, { plausible: { count: 2, ranges: "1–2" }, ocr: { count: 1, ranges: "3" }, "image-only": { count: 1, ranges: "5" } });
+  assert.deepEqual(doc.pageSummary.unjudged, { count: 1, ranges: "4" });
+  assert.equal(doc.pageSummary.worst, "image-only");
+  assert.equal(doc.pageSummary.unrepairedChars, 0);
+  assert.ok(doc.blocks.filter((b) => b.position === 2).every((b) => b.textSource === "ocr"));
+  assert.ok(doc.blocks.filter((b) => b.position < 2).every((b) => b.textSource === "original"));
+  // a PDF without any text layer: every page with a scan is image-only
+  const scanned = D.buildPdfDocument([{ ...scan, position: 0 }, { ...scan, position: 1 }]);
+  assert.equal(scanned.textRuns, 0);
+  assert.deepEqual(scanned.pageSummary.classes, { "image-only": { count: 2, ranges: "1–2" } });
+  assert.equal(D.buildPdfDocument([blank]).pageSummary.worst, null, "nothing judged → no worst class");
+});
+
+test("documentAssessment: only plausible pages can still fail the whole-text test (D3)", () => {
+  const lines = Array(40).fill(ENGLISH_LINE);
+  const clean = D.buildPdfDocument([textPage(0, lines), textPage(1, lines)]);
+  assert.equal(clean.documentAssessment.text.verdict, "plausible");
+  assert.equal(clean.documentAssessment.index, null, "Zotero's index is judged by the caller");
+  // substituted letters: every page plausible, the whole text is not
+  const shifted = D.buildPdfDocument([textPage(0, lines.map(shift3)), textPage(1, lines.map(shift3))]);
+  assert.ok(shifted.pageClasses.every((c) => c.class === "plausible"));
+  assert.equal(shifted.pageSummary.worst, "plausible");
+  assert.deepEqual([shifted.documentAssessment.text.verdict, shifted.documentAssessment.text.why], ["implausible", "no function words"]);
+  // symbols instead of letters, no control codes
+  const soup = D.buildPdfDocument([textPage(0, Array(60).fill("' ' ' =9 '9 A $ ' ' => '9' 6 $ ' ' =9 '9 A $ ' ' => '9' 6 $ ' ' =9"))]);
+  assert.equal(soup.pageClasses[0].class, "plausible");
+  assert.deepEqual([soup.documentAssessment.text.verdict, soup.documentAssessment.text.why], ["implausible", "few letters"]);
+  // too little text for either test
+  assert.equal(D.buildPdfDocument([textPage(0, [ENGLISH_LINE, ENGLISH_LINE])]).documentAssessment.text.verdict, "not judged");
+});
+
+test("indexAssessment: missing, plausible, implausible", () => {
+  assert.deepEqual(D.indexAssessment(""), { verdict: "missing" });
+  assert.deepEqual(D.indexAssessment(null), { verdict: "missing" });
+  assert.equal(D.indexAssessment(Array(60).fill(ENGLISH_LINE).join(" ")).verdict, "plausible");
+  const sh = D.indexAssessment(shift3(Array(60).fill(ENGLISH_LINE).join(" ")));
+  assert.deepEqual([sh.verdict, sh.why], ["implausible", "no function words"]);
+});
+
+test("textSource: tables and figure text carry it too; HTML is original, Zotero's index is zotero-index", () => {
+  const rows = ["Name Value Unit", "Alpha 1.0 m", "Beta 2.0 s", "Gamma 3.0 kg"];
+  const page = { position: 0, pageW: 440, pageH: 666, graphics: [], runs: [] };
+  rows.forEach((r, i) => r.split(" ").forEach((cell, k) => page.runs.push({ str: cell, x: 60 + k * 100, y: 600 - i * 13, w: 30, size: 10, font: "GlyphLessFont" })));
+  const doc = D.buildPdfDocument([page]);
+  const table = doc.elements.find((e) => e.kind === "table");
+  assert.ok(table, "aligned cells give a table");
+  assert.equal(table.textSource, "ocr");
+  assert.equal(D.elementSummary(table).textSource, "ocr");
+  const index = D.buildIndexDocument("A line that\ncontinues here.\n\nSecond para.");
+  assert.deepEqual(index.blocks.map((b) => [b.status, b.joined, b.textSource]), [["inferred", "across lines", "zotero-index"], ["original", undefined, "zotero-index"]]);
+});
+
+test("page classes: 'almost no text' ignores running heads; an image must fill the type area, half a page is not enough", () => {
+  const head = (position) => ({ str: `${240 + position} • R. Conradi et al. • Software Evolution`, x: 60, y: 640, w: 150, size: 8, font: "Times" });
+  const body = (position) => ({ ...textPage(position, Array(20).fill(ENGLISH_LINE)), runs: [head(position), ...textPage(position, Array(20).fill(ENGLISH_LINE)).runs] });
+  // type area of the text pages: x 60–380, y ≈ 350–610
+  const scan = (position, box) => ({ position, pageW: 440, pageH: 666, graphics: [{ kind: "image", box }], runs: [head(position)] });
+  const doc = D.buildPdfDocument([body(0), body(1), body(2), scan(3, [50, 330, 390, 620]), scan(4, [50, 470, 390, 620])]);
+  assert.ok(doc.pageClasses[3].chars >= 20, "the running head alone has 20+ characters");
+  assert.deepEqual(doc.pageClasses.map((c) => c.class), ["plausible", "plausible", "plausible", "image-only", null]);
+  assert.equal(doc.pageClasses[3].why, "almost no text, image fills the page");
 });

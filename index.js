@@ -24,7 +24,12 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
-import { buildPdfDocument, buildHtmlDocument, buildIndexDocument, search as searchDocument, outline as outlineDocument, locateChapter, restrictDocument, pageNumberKind, pageNumberValue as pageNumberValueOf, pageRef, pageRangeRef, resolvePages, restrictToPositions, blockJson, textPlausibility, plausibilityNotes, ANALYSIS_VERSION } from "./document.js";
+import { buildPdfDocument, buildHtmlDocument, buildIndexDocument, search as searchDocument, outline as outlineDocument, locateChapter, restrictDocument, pageNumberKind, pageNumberValue as pageNumberValueOf, pageRef, pageRangeRef, resolvePages, restrictToPositions, blockJson, textPlausibility, plausibilityNotes } from "./document.js";
+import { analysisFingerprint } from "./analysis-fingerprint.js";
+import { createWriter } from "./zotero-write.js";
+import { createJobManager } from "./jobs.js";
+import { buildInfo } from "./build-info.js";
+import { homedir } from "node:os";
 import { readPdf, openPdfDocument, renderRegion, snapshotHtml, parseHtml, isZip, closePdf } from "./pdf-engine.js";
 
 const API_KEY = process.env.ZOTERO_API_KEY || "";
@@ -1129,15 +1134,16 @@ function rememberParsed(key, entry) {
   }
 }
 
-// Analysed PDFs are also kept on disk (CACHE_DIR/<md5>.v<ANALYSIS_VERSION>.json),
-// so a file is analysed once, not again after every restart; a new analysis
-// version starts afresh. Only for files whose bytes match Zotero's MD5. The
+// Analysed PDFs are also kept on disk (CACHE_DIR/<md5>.a<analysis fingerprint>.json),
+// so a file is analysed once, not again after every restart; an analysis with
+// another result (another fingerprint, see analysis-fingerprint.js) starts
+// afresh. Used by item_fulltext only — the text-layer assessment never reads it. Only for files whose bytes match Zotero's MD5. The
 // file is written under a temporary name and then renamed, so a reader never
 // sees half a file; any failure just means no disk cache.
-const analysisFile = (md5) => join(CACHE_DIR, `${md5}.v${ANALYSIS_VERSION}.json`);
-function readAnalysis(md5) {
+const analysisFile = (md5, fp) => join(CACHE_DIR, `${md5}.a${fp}.json`);
+function readAnalysis(md5, fp) {
   try {
-    const f = analysisFile(md5);
+    const f = analysisFile(md5, fp);
     if (!existsSync(f)) return null;
     const doc = JSON.parse(readFileSync(f, "utf8"));
     return doc && Array.isArray(doc.blocks) ? doc : null;
@@ -1145,8 +1151,8 @@ function readAnalysis(md5) {
     return null;
   }
 }
-function writeAnalysis(md5, doc) {
-  const f = analysisFile(md5);
+function writeAnalysis(md5, fp, doc) {
+  const f = analysisFile(md5, fp);
   const tmp = `${f}.${process.pid}.tmp`;
   try {
     mkdirSync(CACHE_DIR, { recursive: true });
@@ -1163,7 +1169,7 @@ function writeAnalysis(md5, doc) {
 
 const firstLine = (e) => String((e && e.message) || e).split("\n")[0];
 
-async function fetchAttachmentFile(attachmentKey, library_type, library_id) {
+async function fetchAttachmentFile(attachmentKey, library_type, library_id, { cache = true } = {}) {
   const key = requireNonBlank(attachmentKey, "attachment_key");
   const { data: item, library } = await fetchAcrossLibraries(`/items/${encodeURIComponent(key)}?format=json`, library_type, library_id);
   const d = item.data || {};
@@ -1174,7 +1180,7 @@ async function fetchAttachmentFile(attachmentKey, library_type, library_id) {
     return { item, library, unavailable: "the attachment is only a link to a web page, there is no stored file" };
   }
   const ext = d.contentType === "application/pdf" ? "pdf" : /html/i.test(d.contentType || "") ? "html" : "bin";
-  const cacheFile = d.md5 ? join(CACHE_DIR, `${d.md5}.${ext}`) : null;
+  const cacheFile = cache && d.md5 ? join(CACHE_DIR, `${d.md5}.${ext}`) : null;
   if (cacheFile && existsSync(cacheFile)) return { item, library, bytes: readFileSync(cacheFile), notes: [] };
 
   const url = `${BASE_URL}/${library.type}/${encodeURIComponent(library.id)}/items/${encodeURIComponent(key)}/file`;
@@ -1246,7 +1252,8 @@ async function loadDocument(attachmentKey, library_type, library_id, { source = 
         const isPdf = d.contentType === "application/pdf" || file.bytes.subarray(0, 5).toString("latin1") === "%PDF-";
         if (isPdf) {
           const md5 = d.md5 && createHash("md5").update(file.bytes).digest("hex") === d.md5 ? d.md5 : null;
-          const stored = md5 ? readAnalysis(md5) : null;
+          const fp = md5 ? await analysisFingerprint().catch(() => null) : null;
+          const stored = md5 && fp ? readAnalysis(md5, fp) : null;
           if (stored) {
             doc = stored;
             handle = await openPdfDocument(file.bytes);
@@ -1254,7 +1261,7 @@ async function loadDocument(attachmentKey, library_type, library_id, { source = 
             const r = await readPdf(file.bytes);
             doc = buildPdfDocument(r.pages, { tagged: r.tagged, pageLabels: r.pageLabels });
             handle = r.handle;
-            if (md5 && doc.blocks.length) writeAnalysis(md5, doc);
+            if (md5 && fp && doc.blocks.length) writeAnalysis(md5, fp, doc);
           }
           // Text quality first: an undecodable text layer explains the layout
           // warnings that may follow. Zotero's index is a second, independent
@@ -2512,11 +2519,15 @@ defineTool(
       "'totalHits' and 'hitPages' always cover all hits. 'outline' gives the headings with the first " +
       "sentence after each, plus all detected tables/figures — use it to decide where to read. 'page' " +
       "restricts query/outline to those pages; alone it returns the text blocks of those pages.\n" +
-      "Every block/element has a 'status': 'original' (content and structure as in the source), " +
-      "'inferred' (content from the source, structure or characters derived — e.g. a paragraph joined " +
-      "across a column or page break, a heading found by its font, a table grid from aligned text, a " +
-      "figure area from drawn lines; check with get_document_element's image), 'unidentified' (no " +
-      "interpretation possible, image only — also text from a page whose fonts carry no Unicode mapping). Every block/element/hit carries 'page' — how to cite it: " +
+      "Every block/element has a 'status' about its structure: 'original' (structure as in the source), " +
+      "'inferred' (structure derived — e.g. a paragraph joined across a column or page break, or across line " +
+      "breaks of Zotero's index; a heading found by its font; a table grid from aligned text; a figure area from " +
+      "drawn lines; check with get_document_element's image), 'unidentified' (an element with no interpretation, " +
+      "e.g. a page without a text layer). Blocks, and elements with text, also have a 'textSource' saying where " +
+      "the characters come from: 'original' (the source's own text), 'ocr' (an OCR text layer — may contain " +
+      "recognition errors), 'repaired' (decoded from glyph ids, see below), 'image-only' (mostly undecodable " +
+      "characters — read it from the page image, never quote it), 'zotero-index' (Zotero's text index, origin " +
+      "unknown). Check a quote against the page image unless textSource is 'original'. Every block/element/hit carries 'page' — how to cite it: " +
       "'p. 12' / 'p. iv' / 'p. IV' / 'p. A-3' (one printed page; case matters), 'pp. 12–13' for a paragraph over a page " +
       "break (the link opens its first page; its 'parts' give each page's text with its own 'p.' page and link — cite " +
       "a quote from one part with that part's page), or 'pos. 3' (3rd page of the " +
@@ -2531,7 +2542,7 @@ defineTool(
       "almost no common function words as garbled (wrong font encoding), and an OCR text layer as such — these are " +
       "defects of the PDF, not of the analysis; read such pages from the page image. One defect is repaired: fonts " +
       "that give only glyph ids (no Unicode mapping) but follow TrueType's standard glyph order are decoded for " +
-      "printable ASCII when the result clearly reads as language — their blocks have status 'inferred', a note names " +
+      "printable ASCII when the result clearly reads as language — their blocks have textSource 'repaired', a note names " +
       "the fonts, and their other glyphs (dashes, quotation marks, accents) appear as U+FFFD. Zotero's index is never " +
       "decoded: without query/outline a garbled index opens with a ⚠️ warning instead of the indexing status.",
     inputSchema: {
@@ -2940,6 +2951,139 @@ defineTool(
   }
 );
 
+// ---------------------------------------------------------------------------
+// Text-layer assessment: 'text:' tags and notes for many PDFs, as background
+// jobs (jobs.js, assess.js, zotero-write.js)
+// ---------------------------------------------------------------------------
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+// Zotero's data folder (its 'storage' holds the files): set by the installer,
+// else Zotero's default.
+const ZOTERO_DATA_DIR = process.env.ZOTERO_DATA_DIR || join(homedir(), "Zotero");
+
+// The file of an attachment for the assessment: from Zotero's local storage
+// when it is there with Zotero's MD5, else downloaded — never from a cache.
+async function assessmentFile(att) {
+  const d = att.data || {};
+  if (d.filename && /^[A-Z0-9]{8}$/.test(att.key)) {
+    const local = join(ZOTERO_DATA_DIR, "storage", att.key, d.filename);
+    if (existsSync(local)) {
+      const bytes = readFileSync(local);
+      if (!d.md5 || createHash("md5").update(bytes).digest("hex") === d.md5) return { bytes, source: "local" };
+    }
+  }
+  const f = await fetchAttachmentFile(att.key, att.library.type, att.library.id, { cache: false });
+  if (f.unavailable) return { unavailable: f.unavailable };
+  return { bytes: f.bytes, source: "download" };
+}
+
+// The PDF attachments of the job's input, in one library.
+async function assessmentAttachments({ library, itemKeys, collection, tag, all }) {
+  const { type, id } = library;
+  const pdfs = (await fetchIndexableAttachments(type, id)).filter((a) => a.data.contentType === "application/pdf" && a.data.linkMode !== "linked_url");
+  if (all) return pdfs.map((a) => ({ key: a.key, library, data: a.data }));
+  const keys = new Set();
+  const parents = new Set();
+  const take = (it) => (it.data.itemType === "attachment" ? keys.add(it.key) : parents.add(it.key));
+  for (const k of itemKeys || []) take(await singleFetch(type, id, `/items/${encodeURIComponent(requireNonBlank(k, "item key"))}?format=json`));
+  const paged = async (path) => {
+    for (let start = 0; ; start += 100) {
+      const page = await singleFetch(type, id, `${path}${path.includes("?") ? "&" : "?"}format=json&limit=100&start=${start}`);
+      page.forEach(take);
+      if (page.length < 100) break;
+    }
+  };
+  if (collection) await paged(`/collections/${encodeURIComponent(collection)}/items/top`);
+  if (tag) await paged(`/items?tag=${encodeURIComponent(tag)}`);
+  return pdfs.filter((a) => keys.has(a.key) || parents.has(a.data.parentItem)).map((a) => ({ key: a.key, library, data: a.data }));
+}
+
+let jobManager = null;
+function jobs() {
+  if (!jobManager) {
+    const build = buildInfo(HERE);
+    jobManager = createJobManager({
+      dir: CACHE_DIR,
+      deps: {
+        listAttachments: assessmentAttachments,
+        getFile: assessmentFile,
+        getIndex: async (att) => {
+          const r = await resolveFullText(att.key, att.library.type, att.library.id);
+          return r.status === "content" ? r.content : null;
+        },
+        writer: createWriter({ apiKey: API_KEY, commit: build.commit }),
+        build,
+        fingerprint: analysisFingerprint,
+      },
+    });
+  }
+  return jobManager;
+}
+
+defineTool(
+  "assess_attachments",
+  {
+    title: "Assess the text layer of PDF attachments (background job)",
+    description:
+      "Checks the text layer of PDF attachments and records the result in Zotero: one 'text:' tag per page class " +
+      "found (text:plausible, text:ocr, text:repaired, text:image-only; text:garbled when the whole text fails the " +
+      "language test; text:no-file, text:error), a tag MCP-build:<commit> naming the build, and — only when there is " +
+      "a finding — a note under the parent item (page ranges per class, characters not repaired, Zotero's index, " +
+      "what to do). Other tags and notes are never touched; a note someone edited is not overwritten. The input is " +
+      "split into one unit per PDF; the job runs in the background and this call returns at once with its job id — " +
+      "follow it with assessment_job. dryRun (default true) analyses and reports what would be written, writing " +
+      "nothing. A writing run (dryRun false) needs ZOTERO_WRITE=true, a key with write access and code that is in git. " +
+      "Attachments assessed by another build are not re-assessed without asking: the job then reports " +
+      "'needsDecision' — ask the user, then assessment_job action 'decide'. Each PDF is read afresh (local Zotero " +
+      "storage, else download), never from a cache.",
+    inputSchema: {
+      library_id: z.string().describe("The library to assess (list_libraries), e.g. '6606399'. Required: a job works in one library."),
+      library_type: z.enum(["user", "group"]).optional().describe("Default: inferred from library_id."),
+      item_keys: z.array(z.string()).optional().describe("Items or attachments to assess (parent items: their PDF attachments)."),
+      collection: z.string().optional().describe("A collection key: the PDFs of its items."),
+      tag: z.string().optional().describe("A tag: the PDFs of the items (or attachments) carrying it."),
+      all: z.boolean().optional().describe("Every PDF attachment of the library."),
+      dryRun: z.boolean().optional().describe("Analyse and report only, write nothing. Default: true."),
+      concurrency: z.number().int().min(1).max(4).optional().describe("Worker threads (1–4). Default: ZOTERO_CONCURRENCY, else 2."),
+    },
+  },
+  async ({ library_id, library_type, item_keys, collection, tag, all, dryRun, concurrency }) => {
+    const id = requireNonBlank(library_id, "library_id");
+    if (!all && !(item_keys && item_keys.length) && !collection && !tag) throw new Error("Give item_keys, collection, tag or all: true.");
+    const type = normalizeType(library_type) || (await inferType(id));
+    const input = { library: { type, id }, itemKeys: item_keys, collection, tag, all: Boolean(all) };
+    return jsonResult(await jobs().start(input, { dryRun: dryRun !== false, concurrency }));
+  }
+);
+
+defineTool(
+  "assessment_job",
+  {
+    title: "Follow or control a text-layer assessment job",
+    description:
+      "action 'status' (default): progress, class distribution, time per PDF, peak memory, failures, PDFs without a " +
+      "parent item (must not exist; skipped), edited notes; detail: true lists every unit. 'list': the jobs. " +
+      "'resume': goes on with open and failed units (also after a restart of Claude Desktop, when a job shows " +
+      "'interrupted'). 'cancel': running units finish, no new ones start. 'decide': for attachments assessed by " +
+      "another build — decisions {<old commit>: 'keep'|'rerun'} or {all: …}, as the user chose; then the job goes on.",
+    inputSchema: {
+      action: z.enum(["status", "list", "resume", "cancel", "decide"]).optional().describe("Default: status."),
+      job_id: z.string().optional().describe("The job (from assess_attachments or action 'list')."),
+      decisions: z.record(z.enum(["keep", "rerun"])).optional().describe("For 'decide': {<old commit>: 'keep'|'rerun'} or {all: 'keep'|'rerun'}."),
+      detail: z.boolean().optional().describe("For 'status': list every unit."),
+    },
+  },
+  async ({ action = "status", job_id, decisions, detail }) => {
+    const m = jobs();
+    if (action === "list") return jsonResult({ jobs: m.list() });
+    const id = requireNonBlank(job_id, "job_id");
+    if (action === "resume") return jsonResult(m.resume(id));
+    if (action === "cancel") return jsonResult(m.cancel(id));
+    if (action === "decide") return jsonResult(m.decide(id, decisions));
+    return jsonResult(m.status(id, { detail: Boolean(detail) }));
+  }
+);
+
 // Only actually start serving over stdio when this file is run directly
 // (e.g. `node index.js`), not when it's imported elsewhere — such as by the
 // test suite, which imports these functions to test them in isolation.
@@ -2997,6 +3141,8 @@ export {
   itemFieldsJson,
   normalizeFieldList,
   fetchAttachmentFile,
+  assessmentAttachments,
+  assessmentFile,
   loadDocument,
   resolveReadable,
   findBookOf,

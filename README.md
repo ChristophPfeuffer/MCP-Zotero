@@ -38,12 +38,18 @@ Downloads: only the build for this system, SHA-256 verified, no admin rights.
 
 1. runs `npm ci` (if needed) and the test suite in this repo — nothing is
    installed if a test fails;
-2. installs `index.js`, `document.js`, `pdf-engine.js`, `package.json` and `package-lock.json` to
+2. installs the program files (`index.js`, `document.js`, `pdf-engine.js`,
+   `zotero-write.js`, `analysis-fingerprint.js`, `assess.js`, `assess-worker.js`,
+   `jobs.js`, `build-info.js`), `package.json` and `package-lock.json` to
    `%LOCALAPPDATA%\zotero-mcp` (macOS: `~/Library/Application Support/zotero-mcp`)
    and runs `npm ci --omit=dev` there when the dependencies changed. The repo
    is only the source;
-3. writes the Claude Desktop entry `zotero` (Windows: via
-   `%LOCALAPPDATA%\node-wrapper\node-wrapper.cmd`; macOS: absolute Node path).
+3. records the git commit and code hash of the installed files in
+   `install.json` (writing assessment runs need code that is in git, see below);
+4. writes the Claude Desktop entry `zotero` (Windows: via
+   `%LOCALAPPDATA%\node-wrapper\node-wrapper.cmd`; macOS: absolute Node path),
+   adding `ZOTERO_CONCURRENCY` (2) and `ZOTERO_DATA_DIR` (`~/Zotero`, if it has
+   a `storage` folder) when missing — values you set by hand are kept.
 
 Every file and the Claude Desktop entry are compared first: unchanged ones are
 left alone, and you're only asked when something would change. The Claude
@@ -70,6 +76,45 @@ others.
 If Zotero can't be reached, tool errors say why (e.g. "the Zotero desktop app
 does not seem to be running", DNS, TLS or timeout problems) instead of
 Node's bare "fetch failed".
+
+## Text-layer assessment (`assess_attachments`, `assessment_job`)
+
+Checks the text layer of many PDF attachments and records the result in Zotero,
+as a background job inside the MCP (one unit per PDF attachment):
+
+- **Tags** on the attachment: one `text:` tag per page class found
+  (`text:plausible`, `text:ocr`, `text:repaired`, `text:image-only`),
+  `text:garbled` when the whole text fails the language test, `text:no-file`,
+  `text:error`, `text:assessing` while a batch of 50 is in progress, and
+  `MCP-build:<commit>` naming the build. Only these tags are ever replaced;
+  every other tag stays (also one that merely starts with `text:`).
+- **Note** under the parent item, only when there is a finding: page ranges per
+  class, characters not repaired, blocks of undecodable characters, the
+  whole-text check, Zotero's index, what to do. The last line is a marker
+  (`zotero-mcp:text-assessment attachment=… md5=… analysis=… commit=… checked=…
+  lines=…`). A note someone edited is never overwritten: if the MCP's original
+  can be rebuilt (checked by the line hashes), the job reports the changes line
+  by line and leaves the note; otherwise the note is renamed "[edited by hand]
+  …", released, and a new note is written. Notes without the marker are never
+  touched. PDFs without a parent item are reported and skipped.
+- **Jobs:** `assess_attachments` (item keys, a collection, a tag, or the whole
+  library; `dryRun` default true) returns at once with a job id;
+  `assessment_job` shows progress, class distribution, time per PDF and peak
+  memory, and can `resume` (also after a restart: the job is persisted in
+  `CACHE_DIR/jobs`), `cancel` and `decide`. Attachments assessed by another
+  build wait for the user's decision (`keep` or `rerun`).
+- **Files:** read from Zotero's local storage (`ZOTERO_DATA_DIR/storage`) when
+  they are there with Zotero's MD5, else downloaded — never from a cache.
+- **Analysis** in `ZOTERO_CONCURRENCY` worker threads (default 2, at most 4).
+- **Writing runs** need `ZOTERO_WRITE=true`, an API key with write access to
+  the library (checked via `/keys/current`), and code that is in git (a git
+  checkout without changes to the program files, or an installed copy whose
+  `install.json` names the commit and whose files are unchanged). Writes always
+  go through the Web API (versioned, 50 objects per request, Backoff/429
+  respected). Dry runs work always.
+- **Analysis fingerprint:** `analysis=` is a hash of the analysis results on
+  fixed test PDFs (`analysis-fingerprint.js`), not a hand-kept version; each
+  fingerprint is described in `docs/analysis-versions.md` (a test checks it).
 
 ## Output (JSON)
 
@@ -139,7 +184,7 @@ downloads the original file and analyses it, answering in JSON:
     30% of the letters, digits and control codes are control codes is reported
     with its page numbers ("No usable text layer on N of M pages"), and is left
     out of column, table and layout checks; every block whose own text is mostly
-    control codes gets `status: "unidentified"` (read it from the page image).
+    control codes gets `textSource: "image-only"` (read it from the page image).
     Zotero's index is then compared as a second extractor ("agrees" → the PDF).
   - *Substituted:* a wrong font encoding gives printable but wrong letters
     ("0RGHO $FFHVV" for "Model Access"). Judged for the whole text only: fewer
@@ -157,7 +202,7 @@ downloads the original file and analyses it, answering in JSON:
     reads as language on its own, and all such fonts together reach ≥ 10%
     function words (raw < 3%). Glyphs above 97 differ between fonts and become
     U+FFFD (never guessed); "=" (glyph 32) can't be told from a space. Blocks
-    with decoded text get `status: "inferred"`, and a note names the fonts. Type 3
+    with decoded text get `textSource: "repaired"`, and a note names the fonts. Type 3
     fonts are never decoded this way, and neither is Zotero's index. The PDF is
     not changed; the lasting fix is a ToUnicode CMap. First case: ACUV7ZMC (IET
     proceedings, WPS + Acrobat Distiller 15; 4 Times New Roman fonts, function
@@ -183,10 +228,35 @@ occur), `context` (paragraphs before/after each hit, at least 1, default 1),
 first sentence, plus all tables/figures), `page` (only these pages — see below;
 alone it returns the text blocks of those pages), `source` (`auto`/`file`/`index`).
 
-Every block and element has a `status`: `original` (content and structure as in
-the source), `inferred` (content from the source, structure derived from the
-layout, or characters decoded from glyph ids — check with the evidence image), `unidentified` (no interpretation,
-image only — also text that is mostly control codes, see *Text check*). Text is normalized silently: accents stored next to their letter are put back on it
+Every block and element has a `status` about its structure: `original`
+(structure as in the source), `inferred` (structure derived: a paragraph joined
+across a column or page break, or across line breaks of Zotero's index; a
+heading found by its font; a table grid from aligned text; a figure area from
+drawn lines — check with the evidence image), `unidentified` (an element with
+no interpretation, e.g. a page without a text layer).
+
+Blocks, and elements with text, also have a `textSource` — where the
+characters come from: `original` (the source's own text), `ocr` (an OCR text
+layer), `repaired` (decoded from glyph ids), `image-only` (mostly undecodable
+characters, read it from the page image), `zotero-index` (Zotero's text index;
+how Zotero got it is unknown). The page classes below use the same words.
+
+**Page classes and document assessment** (analysis only, not in the tool
+output yet). Each PDF page gets one class: `plausible` (text layer without a
+finding — plausible, not proven correct), `ocr`, `repaired` (with the number
+of glyphs that stayed U+FFFD), or `image-only` (text layer unusable, or almost
+no text but an image that fills the page). "Almost no text" means fewer than 20
+characters without running heads/feet and page numbers; "fills the page" means
+covering at least 90% of the document's type area (the median extent of the
+body text on its other pages), or 85% of the page in a file without any body
+text. A page with almost no text and no such image is not judged. A page that qualifies for
+several classes gets the worst (image-only > ocr > repaired > plausible).
+`pageSummary` gives the page ranges per class, the pages not judged, the
+characters not repaired, blocks of unreadable text on otherwise readable pages,
+and the worst class. `documentAssessment` holds what the pages can't show: the
+whole-text test for substituted characters (a document can have only
+`plausible` pages and still fail it) and, filled in by the caller, the
+plausibility of Zotero's index (`plausible` / `implausible` / `missing`). Text is normalized silently: accents stored next to their letter are put back on it
 (`J ́erˆome` → `Jérôme`), ligatures are split (`ﬁ` → `fi`).
 
 **Headings and numbering.** A numbered heading is judged by its sequence, not

@@ -30,11 +30,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import lib from "./installer/install-lib.cjs";
+import { availableParallelism, homedir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { codeHash, CODE_FILES } from "./zotero-write.js";
 
 const { out } = lib;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER_NAME = "zotero";
-const APP_FILES = ["index.js", "document.js", "pdf-engine.js", "package.json", "package-lock.json"];
+const APP_FILES = ["index.js", "document.js", "pdf-engine.js", "zotero-write.js", "analysis-fingerprint.js", "assess.js", "assess-worker.js", "jobs.js", "build-info.js", "package.json", "package-lock.json"];
 const MARKER_FILE = "install.json";
 const MARKER_ID = "zotero-mcp-installer";
 
@@ -78,12 +81,23 @@ export function existingSettings(existingEntry) {
   };
 }
 
+// Worker threads for the assessment jobs: 2 — measured on the Lenovo T450
+// (2 cores, 4 threads; 2026-11-29): 1 worker 30.8 s, 2 26.2 s, 4 24.9 s for 20
+// PDFs, each worker about +150–200 MB. Never more than the machine's
+// parallelism; at most 4 (Zotero asks for at most 4 concurrent requests).
+export function defaultConcurrency(parallelism = availableParallelism()) {
+  return Math.max(1, Math.min(2, parallelism, 4));
+}
+
 // The entry: other fields and env keys the user added are kept; command,
-// args and the two Zotero settings are set.
-export function buildEntry({ existingEntry, command, targetDir, useLocal, apiKey }) {
+// args and the two Zotero settings are set. ZOTERO_CONCURRENCY and
+// ZOTERO_DATA_DIR are added when missing — a value the user set is kept.
+export function buildEntry({ existingEntry, command, targetDir, useLocal, apiKey, concurrency, dataDir }) {
   const env = { ...((existingEntry && existingEntry.env) || {}), ZOTERO_LOCAL: useLocal ? "true" : "false" };
   if (!useLocal && apiKey) env.ZOTERO_API_KEY = apiKey;
   else delete env.ZOTERO_API_KEY;
+  if (concurrency !== undefined && env.ZOTERO_CONCURRENCY === undefined) env.ZOTERO_CONCURRENCY = String(concurrency);
+  if (dataDir && env.ZOTERO_DATA_DIR === undefined) env.ZOTERO_DATA_DIR = dataDir;
   return { ...(existingEntry || {}), command, args: [join(targetDir, "index.js")], env };
 }
 
@@ -104,6 +118,24 @@ export function needsTargetInstall(changedFiles, targetDir, exists = existsSync)
     changedFiles.includes("package-lock.json") ||
     !exists(join(targetDir, "node_modules", "@modelcontextprotocol", "sdk"))
   );
+}
+
+// What install.json records about the installed build, for writing
+// assessment runs (build-info.js): the git commit of this repository, the
+// code hash of the program files, and program files with uncommitted changes
+// (then writing runs are refused). git(args) → {status, stdout} (injectable).
+export function buildRecord(repoDir, code, git = (args) => spawnSync("git", ["-C", repoDir, ...args], { encoding: "utf8", windowsHide: true })) {
+  const head = git(["rev-parse", "--short", "HEAD"]);
+  if (head.error || head.status !== 0) return { commit: null, code };
+  const st = git(["status", "--porcelain", "--", ...CODE_FILES]);
+  const uncommitted = st.error || st.status !== 0 ? ["(git status failed)"] : st.stdout.split("\n").filter(Boolean).map((l) => l.slice(3).trim());
+  return { commit: head.stdout.trim(), code, ...(uncommitted.length ? { uncommitted } : {}) };
+}
+
+// Zotero's data folder (holds 'storage'): its default place, if it is there.
+export function defaultDataDir(home = homedir(), exists = existsSync) {
+  const d = join(home, "Zotero");
+  return exists(join(d, "storage")) ? d : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -205,7 +237,11 @@ async function installFiles(prompter, targetDir, wrapperDir) {
   } else {
     out.debug("Runtime dependencies unchanged.");
   }
-  const marker = JSON.stringify({ installedBy: MARKER_ID, wrapperDir }, null, 2) + "\n";
+  const build = buildRecord(HERE, codeHash(targetDir));
+  if (!build.commit) out.warn("No git commit known for this code — the MCP will only do dry assessment runs (no writes to Zotero).");
+  else if (build.uncommitted) out.warn(`Uncommitted changes in ${build.uncommitted.join(", ")} — the MCP will only do dry assessment runs until the code is committed and installed again.`);
+  else out.debug(`Build: commit ${build.commit}, code ${build.code}.`);
+  const marker = JSON.stringify({ installedBy: MARKER_ID, wrapperDir, ...build }, null, 2) + "\n";
   const m = lib.writeIfChanged(join(targetDir, MARKER_FILE), marker);
   (m === "unchanged" ? out.debug : out.ok)(`${MARKER_FILE}: ${m}`);
   const node = await lib.ensureNodeWrapper(prompter, { wrapperDir });
@@ -230,7 +266,7 @@ export async function main() {
     const command = await installFiles(prompter, targetDir, wrapperDir);
 
     out.section("3/3 — Claude Desktop");
-    const entry = buildEntry({ existingEntry, command, targetDir, useLocal, apiKey });
+    const entry = buildEntry({ existingEntry, command, targetDir, useLocal, apiKey, concurrency: defaultConcurrency(), dataDir: defaultDataDir() || undefined });
     const status = await lib.applyClaudeEntry({ configPath, name: SERVER_NAME, entry, prompter });
     if (status === "new" || status === "changed") {
       out.warn(`Restart Claude Desktop (${process.platform === "darwin" ? "Cmd+Q" : "fully quit, not just close the window"}) to load "${SERVER_NAME}".`);

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { rememberedLocations, oldLocation, existingSettings, buildEntry, needsTargetInstall, lockOutOfSync, chooseSettings } from "./install.js";
+import { rememberedLocations, oldLocation, existingSettings, buildEntry, needsTargetInstall, lockOutOfSync, chooseSettings, defaultConcurrency, buildRecord, defaultDataDir } from "./install.js";
 
 test("rememberedLocations: found via the entry's index.js folder + our install.json marker", () => {
   const dir = mkdtempSync(join(tmpdir(), "zot-inst-"));
@@ -98,4 +98,31 @@ test("chooseSettings: a key from another Claude Desktop config is offered first"
   assert.equal((await chooseSettings(no, { env: { ZOTERO_LOCAL: "false" } }, false, { otherKey, newKey: "", log: silent })).apiKey, "typed");
   const first = prompterWith(["y", "y"]); // no entry yet: Web API? yes, use other key? yes
   assert.deepEqual(await chooseSettings(first, undefined, false, { otherKey, newKey: "", log: silent }), { useLocal: false, apiKey: "fromstore" });
+});
+
+test("defaultConcurrency: 2 worker threads (measured on the T450), never more than the machine has", () => {
+  assert.deepEqual([defaultConcurrency(1), defaultConcurrency(2), defaultConcurrency(4), defaultConcurrency(16)], [1, 2, 2, 2]);
+});
+
+test("buildEntry: ZOTERO_CONCURRENCY and ZOTERO_DATA_DIR are added when missing; values set by hand are kept", () => {
+  const fresh = buildEntry({ existingEntry: { env: {} }, command: "N", targetDir: "/t", useLocal: false, apiKey: "k", concurrency: 2, dataDir: "C:/Users/u/Zotero" });
+  assert.equal(fresh.env.ZOTERO_CONCURRENCY, "2");
+  assert.equal(fresh.env.ZOTERO_DATA_DIR, "C:/Users/u/Zotero");
+  const manual = buildEntry({ existingEntry: { env: { ZOTERO_CONCURRENCY: "3", ZOTERO_DATA_DIR: "D:/Zotero" } }, command: "N", targetDir: "/t", useLocal: false, apiKey: "k", concurrency: 2, dataDir: "C:/Users/u/Zotero" });
+  assert.equal(manual.env.ZOTERO_CONCURRENCY, "3");
+  assert.equal(manual.env.ZOTERO_DATA_DIR, "D:/Zotero");
+  const none = buildEntry({ existingEntry: { env: {} }, command: "N", targetDir: "/t", useLocal: false, apiKey: "k", concurrency: 2 });
+  assert.equal(none.env.ZOTERO_DATA_DIR, undefined, "no Zotero folder found: left to the MCP's default");
+});
+
+test("buildRecord: the commit and code of the installed build; program files with uncommitted changes are listed", () => {
+  const git = (status) => (args) => (args[0] === "rev-parse" ? { status: 0, stdout: "3de21eb\n" } : { status: 0, stdout: status });
+  assert.deepEqual(buildRecord("/r", "c0de1234", git("")), { commit: "3de21eb", code: "c0de1234" });
+  assert.deepEqual(buildRecord("/r", "c0de1234", git(" M jobs.js\n?? assess.js\n")), { commit: "3de21eb", code: "c0de1234", uncommitted: ["jobs.js", "assess.js"] });
+  assert.deepEqual(buildRecord("/r", "c0de1234", () => ({ status: 128, stdout: "" })), { commit: null, code: "c0de1234" });
+});
+
+test("defaultDataDir: ~/Zotero when it has a storage folder, else none", () => {
+  assert.equal(defaultDataDir("/home/u", (p) => p === join("/home/u", "Zotero", "storage")), join("/home/u", "Zotero"));
+  assert.equal(defaultDataDir("/home/u", () => false), null);
 });
