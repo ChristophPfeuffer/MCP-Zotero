@@ -290,7 +290,7 @@ test("noteEdits: Zotero's wrapping alone is no edit; added and changed lines are
   assert.equal(W.noteEdits("<p>not ours</p>"), null);
 });
 
-test("same result: an edited note is kept and compared line by line with the rebuilt original", async () => {
+test("same result: an edited note is compared line by line; the MCP's lines are restored, the person's kept as comments", async () => {
   const api = mockZotero({ items: [attachment("AAAAAAAA")] });
   const content = {
     title: "Text layer check: repaired",
@@ -315,12 +315,27 @@ test("same result: an edited note is kept and compared line by line with the reb
     { type: "deleted", line: 4, text: "Whole-text check: plausible." },
     { type: "added", line: 4, text: "Thats put in by human." },
   ]);
-  assert.match(api.store.get(key).data.note, /Thats put in by human/, "the note is left as it is");
+  assert.equal(r.restored, true);
+  assert.deepEqual(W.noteLines(api.store.get(key).data.note).slice(0, 7), [
+    "Text layer check: repaired [modified]",
+    "Pages 1–7: repaired.",
+    '11 characters could not be repaired. An "=" may appear as a space.',
+    "11 characters could not be repaired.",
+    "Whole-text check: plausible.",
+    "Thats put in by human.",
+    "What to do: check quotes.",
+  ], "original back in place, the changed version kept right below it, the addition where it was");
   const seen = await later.inspectNote(LIB, "PARENT01", "AAAAAAAA", { marker, content });
-  assert.deepEqual(seen.diff, r.diff);
+  assert.deepEqual(seen.diff, [
+    { type: "added", line: 4, text: "11 characters could not be repaired." },
+    { type: "added", line: 6, text: "Thats put in by human." },
+  ], "after restoring only the person's additions differ");
+  const before = api.log.length;
+  assert.equal((await later.upsertNote(LIB, "PARENT01", marker, content)).restored, undefined);
+  assert.ok(!api.log.slice(before).some((x) => x.method !== "GET"), "restored once: the next run writes nothing");
 });
 
-test("other result: an edited note is renamed '[edited by hand]', released, and a new note created", async () => {
+test("other result: an edited note gets ' [modified]', is released, and a new note created", async () => {
   const api = mockZotero({ items: [attachment("AAAAAAAA")] });
   const w = writer(api, { today: () => "2026-11-29" });
   const v6 = { attachmentKey: "AAAAAAAA", md5: "0123456789abcdef0123456789abcdef", analysis: "a1b2c3d4" };
@@ -333,7 +348,7 @@ test("other result: an edited note is renamed '[edited by hand]', released, and 
   assert.deepEqual(r.edits.added, [{ line: 4, text: "My remark" }]);
   assert.notEqual(r.key, oldKey);
   const renamed = api.store.get(oldKey).data.note;
-  assert.match(renamed, /<h2>\[edited by hand\] Text layer check: repaired<\/h2>/);
+  assert.match(renamed, /<h2>Text layer check: repaired \[modified\]<\/h2>/);
   assert.match(renamed, /My remark/);
   assert.equal(W.parseMarker(renamed), null, "no longer the MCP's note");
   assert.match(renamed, /zotero-mcp:text-assessment-edited attachment=AAAAAAAA/, "but still says where it came from");
@@ -353,7 +368,7 @@ test("removeNote: an edited note is released instead of deleted; force deletes i
   const r = await w.removeNote(LIB, "PARENT01", "AAAAAAAA");
   assert.equal(r.action, "released-edited");
   assert.ok(api.store.has(key));
-  assert.match(api.store.get(key).data.note, /\[edited by hand\]/);
+  assert.match(api.store.get(key).data.note, /<h2>Text layer check \[modified\]<\/h2>/);
   assert.equal((await w.removeNote(LIB, "PARENT01", "AAAAAAAA")).action, "none", "released: not the MCP's any more");
   const { key: k2 } = await w.upsertNote(LIB, "PARENT01", marker, { title: "Text layer check", lines: ["Pages 1–12 OCR."] });
   api.store.get(k2).data.note += "<p>x</p>";
@@ -440,4 +455,41 @@ test("setTextTags: the same tags in another order (Zotero returns them sorted) a
   const r = await writer(api, { commit: "cef9493" }).setTextTags(LIB, [{ key: "AAAAAAAA", values: ["repaired"] }]);
   assert.deepEqual(r, { written: [], unchanged: ["AAAAAAAA"], failed: [] });
   assert.ok(!api.log.some((x) => x.method === "POST"), "no write");
+});
+
+test("same result: deleted MCP lines come back, added lines (with formatting) stay, a changed marker gets its original back", async () => {
+  const api = mockZotero({ items: [attachment("AAAAAAAA")] });
+  const w = writer(api, { today: () => "2026-11-29" });
+  const marker = { attachmentKey: "AAAAAAAA", md5: "0123456789abcdef0123456789abcdef", analysis: "a1b2c3d4" };
+  const content = { title: "Text layer check: repaired", lines: ["Pages 1–7: repaired.", "What to do: check quotes."] };
+  const { key } = await w.upsertNote(LIB, "PARENT01", marker, content);
+  api.store.get(key).data.note = zoteroEdited(
+    api.store.get(key).data.note.replace("<p>What to do: check quotes.</p>\n", "").replace(/(lines=[0-9a-f,]+)<\/p>/, "$1, new modification</p>"),
+    "<p><strong>That</strong> is another</p>"
+  );
+  const r = await w.upsertNote(LIB, "PARENT01", marker, content);
+  assert.equal(r.action, "kept-edited");
+  assert.equal(r.restored, true);
+  const note = api.store.get(key).data.note;
+  assert.deepEqual(W.noteLines(note).map((l) => l.replace(/ lines=.*/, " lines=…")), [
+    "Text layer check: repaired [modified]",
+    "Pages 1–7: repaired.",
+    "What to do: check quotes.",
+    "zotero-mcp:text-assessment attachment=AAAAAAAA md5=0123456789abcdef0123456789abcdef analysis=a1b2c3d4 checked=2026-11-29 lines=…",
+    ", new modification",
+    "That is another",
+  ]);
+  assert.ok(W.parseMarker(note).lines.length === 3 && !/new modification<\/p>$/.test(note.split("zotero-mcp")[1].split("\n")[0]), "the marker is exact again");
+  assert.match(note, /<p><strong>That<\/strong> is another<\/p>/, "the person's formatting stays");
+  const before = api.log.length;
+  const again = await w.upsertNote(LIB, "PARENT01", marker, content);
+  assert.deepEqual([again.action, again.restored], ["kept-edited", undefined]);
+  assert.ok(!api.log.slice(before).some((x) => x.method !== "GET"), "nothing written the second time");
+  assert.equal((note.match(/\[modified\]/g) || []).length, 1);
+});
+
+test("modifiedHtml: once, at the end of the first heading; a note without heading gets a first paragraph", () => {
+  assert.equal(W.modifiedHtml("<h2>T</h2><p>a</p>"), "<h2>T [modified]</h2><p>a</p>");
+  assert.equal(W.modifiedHtml("<h2>T [modified]</h2><p>a</p>"), "<h2>T [modified]</h2><p>a</p>");
+  assert.equal(W.modifiedHtml('<div data-schema-version="9"><p>a</p></div>'), '<div data-schema-version="9"><p>[modified]</p><p>a</p></div>');
 });

@@ -88,21 +88,29 @@ const sameTags = (a, b) => JSON.stringify((a || []).map(tagKey).sort()) === JSON
 // Someone edited the note (a line hash or the marker line doesn't match):
 // - the text the MCP would write now has exactly the line hashes of the
 //   marker → it is the original: compared line by line with the note
-//   (added / changed / deleted, with line numbers and text), reported, and
-//   the note is left as it is;
+//   (added / changed / deleted, with line numbers and text) and reported.
+//   The MCP's content wins (Uwe, 2026-11-29: a person may comment, not
+//   delete): deleted lines of the MCP are put back where they were, a changed
+//   line gets its original back with the person's version kept right below
+//   it, lines a person added stay as they are (with their formatting). The
+//   title gets " [modified]" (once); the note stays the MCP's (marker kept),
+//   so later runs compare it again;
 // - otherwise (other file, other result) the original can't be rebuilt →
-//   reported as edited by hand, the note is renamed ("[edited by hand]"
-//   before its title, marker word "…-edited", so the MCP never touches it
-//   again) and a new note with the standard title is created.
+//   reported as edited by hand, the note gets " [modified]" and is released
+//   (marker word "…-edited": the MCP never touches it again), and a new note
+//   with the standard title is created.
+// " [modified]" at the end of a line is not part of its hash, so marking a
+// note is not an edit of its own.
 // Every new analysis result hash must be documented exactly
 // (docs/analysis-versions.md): what it changes in the result and in the note.
 
 const MARKER = "zotero-mcp:text-assessment";
 const EDITED_MARKER = `${MARKER}-edited`;
-const EDITED_TITLE = "[edited by hand] ";
+const MODIFIED = " [modified]";
 
 const squash = (s) => String(s).replace(/\s+/g, " ").trim();
-const lineHash = (text) => createHash("sha1").update(squash(text).normalize("NFC")).digest("hex").slice(0, 8);
+const unmarked = (text) => (text.endsWith(MODIFIED.trim()) ? squash(text.slice(0, -MODIFIED.trim().length)) : text);
+const lineHash = (text) => createHash("sha1").update(unmarked(squash(text)).normalize("NFC")).digest("hex").slice(0, 8);
 
 function markerLine({ attachmentKey, md5, analysis, commit, checked }, hashes = []) {
   const build = commit ? ` commit=${commit}` : "";
@@ -226,8 +234,8 @@ function similarity(x, y) {
 const CHANGED_SIMILARITY = 0.5;
 
 function noteDiff(originalHtml, currentHtml) {
-  const a = noteLines(originalHtml);
-  const b = noteLines(currentHtml);
+  const a = noteLines(originalHtml).map(unmarked);
+  const b = noteLines(currentHtml).map(unmarked);
   const n = a.length;
   const m = b.length;
   const lcs = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
@@ -279,18 +287,107 @@ function noteDiff(originalHtml, currentHtml) {
   return out;
 }
 
+// The note's blocks (paragraphs, headings, list items) with their HTML and
+// text, without empty ones.
+function noteBlocks(html) {
+  const out = [];
+  for (const m of String(html || "").matchAll(BLOCK)) {
+    const text = squash(decodeHtml(m[2].replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, "")));
+    if (text) out.push({ html: m[0], text, key: unmarked(text) });
+  }
+  return out;
+}
+
+// The note with the MCP's content restored (see the header): the original's
+// blocks in their order, the person's additions where they were, a changed
+// MCP line as original + the person's version below it. A changed marker
+// line gets the original marker back; what the person appended to it stays
+// as a paragraph of its own.
+function restoreNote(originalHtml, currentHtml) {
+  const a = noteBlocks(originalHtml);
+  const b = noteBlocks(currentHtml);
+  const n = a.length;
+  const m = b.length;
+  const lcs = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) lcs[i][j] = a[i].key === b[j].key ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+  const out = [];
+  let hunk = { deleted: [], added: [] };
+  const comment = (orig, mine) => {
+    if (!isMarkerLine(orig.text)) return mine.html;
+    const rest = squash(mine.text.replace(orig.text, ""));
+    return rest ? `<p>${escapeHtml(rest)}</p>` : null;
+  };
+  const flush = () => {
+    const pairOf = new Map(); // deleted index → added index
+    const used = new Set();
+    hunk.deleted.forEach((de, d) => {
+      let best = -1;
+      let bestSim = CHANGED_SIMILARITY;
+      hunk.added.forEach((ad, k) => {
+        const sim = isMarkerLine(de.text) && isMarkerLine(ad.text) ? 1 : similarity(de.text, ad.text);
+        if (!used.has(k) && sim >= bestSim) {
+          best = k;
+          bestSim = sim;
+        }
+      });
+      if (best >= 0) {
+        used.add(best);
+        pairOf.set(d, best);
+      }
+    });
+    hunk.deleted.forEach((de, d) => {
+      out.push(de.html);
+      if (pairOf.has(d)) {
+        const c = comment(de, hunk.added[pairOf.get(d)]);
+        if (c) out.push(c);
+      }
+    });
+    hunk.added.forEach((ad, k) => {
+      if (!used.has(k)) out.push(ad.html);
+    });
+    hunk = { deleted: [], added: [] };
+  };
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i].key === b[j].key) {
+      flush();
+      out.push(b[j].html);
+      i++;
+      j++;
+    } else if (j < m && (i === n || lcs[i][j + 1] >= lcs[i + 1][j])) {
+      hunk.added.push(b[j]);
+      j++;
+    } else {
+      hunk.deleted.push(a[i]);
+      i++;
+    }
+  }
+  flush();
+  return out.join("\n");
+}
+
 // The same content as the note's, ignoring Zotero's wrapping and the date of
 // the check in the marker?
 const withoutDate = (lines) => lines.map((l) => (isMarkerLine(l) ? l.replace(/ checked=\d{4}-\d{2}-\d{2}/, "") : l));
 const sameContent = (html, newHtml) => JSON.stringify(withoutDate(noteLines(html))) === JSON.stringify(withoutDate(noteLines(newHtml)));
 
-// The edited note handed back to its author: "[edited by hand]" before the
-// title and the marker word changed, so the MCP never treats it as its own
-// again. Everything else stays as the person left it.
+// " [modified]" at the end of the note's title (its first heading), once.
+// Without a heading a "[modified]" paragraph is put first.
+function modifiedHtml(html) {
+  const s = String(html);
+  const h = s.match(/(<h[1-6]\b[^>]*>)([\s\S]*?)(<\/h[1-6]>)/i);
+  if (!h) return s.replace(/^(\s*<div\b[^>]*>)?/i, (m) => `${m}<p>${MODIFIED.trim()}</p>`);
+  if (squash(decodeHtml(h[2].replace(/<[^>]+>/g, ""))).endsWith(MODIFIED.trim())) return s;
+  return s.replace(h[0], `${h[1]}${h[2]}${MODIFIED}${h[3]}`);
+}
+const isModified = (html) => modifiedHtml(html) === String(html);
+
+// The edited note handed back to its author: " [modified]" after the title
+// and the marker word changed, so the MCP never treats it as its own again.
+// Everything else stays as the person left it.
 function releasedHtml(html) {
-  let out = String(html).replace(/(<h[1-6]\b[^>]*>)(?!\[edited by hand\] )/i, `$1${EDITED_TITLE}`);
-  out = out.split(`${MARKER} attachment=`).join(`${EDITED_MARKER} attachment=`);
-  return out;
+  return modifiedHtml(html).split(`${MARKER} attachment=`).join(`${EDITED_MARKER} attachment=`);
 }
 
 // --- HTTP -------------------------------------------------------------------
@@ -495,11 +592,13 @@ function createWriter({
   // marker: {attachmentKey, md5, analysis, commit?, checked?} (checked defaults
   // to today); content: {title, lines}. Returns {action, key, ...}:
   //   created / replaced / unchanged — the MCP's note, not edited by anyone;
-  //   kept-edited — edited, original rebuildable (same result): left as it is,
-  //     with `diff` against the MCP's original text (see noteDiff);
+  //   kept-edited — edited, original rebuildable (same result): the MCP's
+  //     lines restored, the person's additions kept, " [modified]" after the
+  //     title; `diff` against the original (see noteDiff), `restored` when
+  //     the note was written;
   //   released-edited — edited, original not rebuildable (other file or
-  //     result): renamed "[edited by hand] …" (key `released`,
-  //     `edits` from the hashes) and a new note created (key).
+  //     result): " [modified]" and released (key `released`, `edits` from
+  //     the hashes), and a new note created (key).
   async function upsertNote(library, parentKey, marker, content) {
     await checkWriteAccess(library);
     if (!parentKey) throw new Error(`Attachment ${marker.attachmentKey} has no parent item — no note is written for it.`);
@@ -518,7 +617,11 @@ function createWriter({
       if (rebuildable(old, content)) {
         // the new text is the original (checked by its line hashes): rebuilt with the old marker
         const original = noteHtml({ ...m, commit: old.commit, analysis: old.analysis, checked: old.checked }, content);
-        return { action: "kept-edited", key: existing.key, diff: noteDiff(original, existing.data.note) };
+        const diff = noteDiff(original, existing.data.note);
+        const restored = modifiedHtml(restoreNote(original, existing.data.note));
+        const write = !(sameContent(restored, existing.data.note) && isModified(existing.data.note));
+        if (write && !(await patchNote(library, existing, restored, "restoring the edited assessment note"))) continue;
+        return { action: "kept-edited", key: existing.key, diff, ...(write ? { restored: true } : {}) };
       }
       if (!(await patchNote(library, existing, releasedHtml(existing.data.note), "renaming the edited assessment note"))) continue;
       const key = await createNote(library, parentKey, m.attachmentKey, html);
@@ -528,8 +631,8 @@ function createWriter({
   }
 
   // Removes the MCP's note for an attachment (when the file has no finding
-  // any more). A note someone edited is not deleted but renamed "[edited by
-  // hand] …" and left to its author, unless force is set (only on an explicit
+  // any more). A note someone edited is not deleted but gets " [modified]"
+  // and is released to its author, unless force is set (only on an explicit
   // request). Returns {action: 'deleted' | 'none' | 'released-edited', key?,
   // edits?}.
   async function removeNote(library, parentKey, attachmentKey, { force = false } = {}) {
@@ -572,4 +675,4 @@ function createWriter({
   return { checkWriteAccess, setTextTags, upsertNote, removeNote, inspectNote };
 }
 
-export { createWriter, textTags, mergeTextTags, markerLine, parseMarker, noteHtml, noteLines, noteEdits, noteDiff, releasedHtml, codeHash, CODE_FILES, TEXT_CLASSES, TEXT_ALONE, BATCH };
+export { createWriter, textTags, mergeTextTags, markerLine, parseMarker, noteHtml, noteLines, noteEdits, noteDiff, restoreNote, releasedHtml, modifiedHtml, codeHash, CODE_FILES, TEXT_CLASSES, TEXT_ALONE, BATCH };

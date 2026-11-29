@@ -96,10 +96,13 @@ as a background job inside the MCP (one unit per PDF attachment):
   class, characters not repaired, blocks of undecodable characters, the
   whole-text check, Zotero's index, what to do. The last line is a marker
   (`zotero-mcp:text-assessment attachment=… md5=… analysis=… commit=… checked=…
-  lines=…`). A note someone edited is never overwritten: if the MCP's original
-  can be rebuilt (checked by the line hashes), the job reports the changes line
-  by line and leaves the note; otherwise the note is renamed "[edited by hand]
-  …", released, and a new note is written. Notes without the marker are never
+  lines=…`). The MCP's content wins — a person may add comments, not delete:
+  if the MCP's original can be rebuilt (checked by the line hashes), the job
+  reports the changes line by line, puts deleted MCP lines back, restores a
+  changed MCP line with the person's version kept right below it, keeps added
+  lines (with their formatting), and adds " [modified]" to the title; the note
+  stays the MCP's. Otherwise the note gets " [modified]", is released (the MCP
+  never touches it again), and a new note is written. Notes without the marker are never
   touched. PDFs without a parent item are reported and skipped.
 - **Jobs:** `assess_attachments` (item keys, a collection, a tag, or the whole
   library; `dryRun` default true) returns at once with a job id;

@@ -15,7 +15,8 @@ The fingerprint is part of the analysis cache file names of `item_fulltext`
 note is compared with its original only when the text the MCP would write
 now has exactly the line hashes recorded in the marker — checked, not assumed
 (`zotero-write.js`). Otherwise the original can't be rebuilt from the code:
-the edited note is renamed "[edited by hand] …" and a new note is written.
+the edited note gets " [modified]" after its title, is released, and a new
+note is written.
 This history is then the only way to explain an old note.
 
 **Rule:** every new fingerprint gets a section here, with the fingerprint in
