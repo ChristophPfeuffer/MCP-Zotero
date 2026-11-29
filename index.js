@@ -2979,7 +2979,10 @@ async function assessmentFile(att) {
 
 // The PDF attachments of the job's input, in one library.
 async function assessmentAttachments({ library, itemKeys, collection, tag, all }) {
-  const { type, id } = library;
+  // library.type is "group"/"user" (as the tools and zotero-write.js take it); the
+  // URL paths of this file use "groups"/"users"
+  const type = normalizeType(library.type);
+  const { id } = library;
   const pdfs = (await fetchIndexableAttachments(type, id)).filter((a) => a.data.contentType === "application/pdf" && a.data.linkMode !== "linked_url");
   if (all) return pdfs.map((a) => ({ key: a.key, library, data: a.data }));
   const keys = new Set();
@@ -3050,7 +3053,7 @@ defineTool(
   async ({ library_id, library_type, item_keys, collection, tag, all, dryRun, concurrency }) => {
     const id = requireNonBlank(library_id, "library_id");
     if (!all && !(item_keys && item_keys.length) && !collection && !tag) throw new Error("Give item_keys, collection, tag or all: true.");
-    const type = normalizeType(library_type) || (await inferType(id));
+    const type = library_type || ((await inferType(id)) === "users" ? "user" : "group");
     const input = { library: { type, id }, itemKeys: item_keys, collection, tag, all: Boolean(all) };
     return jsonResult(await jobs().start(input, { dryRun: dryRun !== false, concurrency }));
   }

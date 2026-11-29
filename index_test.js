@@ -2630,3 +2630,26 @@ test("formatCoverageReport: counts and lists implausible indexed attachments wit
   assert.ok(text.includes("not the document's real text: 1"));
   assert.ok(text.includes("only 18.5% letters — Software Engineering 3 (EYIHK836)"));
 });
+
+// ---------------------------------------------------------------------------
+// Text-layer assessment: input resolution (library type as the tools take it)
+// ---------------------------------------------------------------------------
+
+test("assessmentAttachments: library {type: 'group'} → /groups/<id>/… URLs; a parent key selects its PDF attachments, linked URLs are left out", async () => {
+  const { assessmentAttachments } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const urls = [];
+  const att = (key, extra) => ({ key, data: { key, itemType: "attachment", contentType: "application/pdf", linkMode: "imported_file", parentItem: "PARENT01", ...extra } });
+  globalThis.fetch = async (url) => {
+    urls.push(new URL(url).pathname);
+    const p = new URL(url).pathname;
+    const body =
+      p === "/groups/6606399/items" ? [att("AAAAAAAA"), att("BBBBBBBB", { linkMode: "linked_url" }), att("CCCCCCCC", { parentItem: "OTHER001" }), att("DDDDDDDD", { contentType: "text/html" })]
+      : p === "/groups/6606399/items/PARENT01" ? { key: "PARENT01", data: { key: "PARENT01", itemType: "journalArticle" } }
+      : null;
+    return { ok: Boolean(body), status: body ? 200 : 404, statusText: "", headers: { get: () => null }, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+  const r = await assessmentAttachments({ library: { type: "group", id: "6606399" }, itemKeys: ["PARENT01"] });
+  assert.deepEqual(r.map((a) => a.key), ["AAAAAAAA"]);
+  assert.deepEqual(r[0].library, { type: "group", id: "6606399" }, "the library is handed on as the writer takes it");
+  assert.ok(urls.every((u) => u.startsWith("/groups/6606399/")), urls.join(" "));
+});

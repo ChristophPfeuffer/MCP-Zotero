@@ -116,3 +116,5 @@ TODO on the Alienware:
 3. Decide whether the installer's default (2) fits the Alienware or should take cores and memory into account.
 4. Check that the local Zotero storage path there is `~\Zotero\storage` and that the PDFs are present (else they are downloaded).
 5. Mac mini: the same measurement and the `installMAC.command` path are still unchecked.
+
+TODO after the test runs (Uwe, 2026-11-29): make the library type consistent. `index.js` uses `groups`/`users` internally (as in the URLs), the tools and `zotero-write.js` take `group`/`user`; the job code converts at the boundary (`assessmentAttachments`, `assess_attachments`). Target: one representation `{type: "group"|"user", id}` everywhere, turned into `/groups/…` only where a URL is built. Touches every tool in `index.js`, so its own step with its own tests.
