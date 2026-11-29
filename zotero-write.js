@@ -69,7 +69,11 @@ function mergeTextTags(existing, tags) {
   return [...kept, ...tags.map((tag) => ({ tag }))];
 }
 
-const sameTags = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// Same set of tags? Order doesn't count: Zotero returns tags sorted, not in
+// the order they were written (seen on 2026-11-29: an unchanged result was
+// written again because of the order alone).
+const tagKey = (t) => `${t.tag}\u0000${t.type || 0}`;
+const sameTags = (a, b) => JSON.stringify((a || []).map(tagKey).sort()) === JSON.stringify((b || []).map(tagKey).sort());
 
 // --- notes -------------------------------------------------------------------
 //

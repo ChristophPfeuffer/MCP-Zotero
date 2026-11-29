@@ -434,3 +434,10 @@ test("codeHash: one value over the program files and package-lock.json; line end
   assert.ok(W.CODE_FILES.includes("package-lock.json"));
   assert.match(W.codeHash(), /^[0-9a-f]{8}$/, "the repository's own build");
 });
+
+test("setTextTags: the same tags in another order (Zotero returns them sorted) are unchanged — nothing is written", async () => {
+  const api = mockZotero({ items: [attachment("AAAAAAAA", [{ tag: "MCP-build:cef9493" }, { tag: "keep me" }, { tag: "text:repaired" }])] });
+  const r = await writer(api, { commit: "cef9493" }).setTextTags(LIB, [{ key: "AAAAAAAA", values: ["repaired"] }]);
+  assert.deepEqual(r, { written: [], unchanged: ["AAAAAAAA"], failed: [] });
+  assert.ok(!api.log.some((x) => x.method === "POST"), "no write");
+});
