@@ -60,6 +60,9 @@ const STATUS_MEANINGS = {
   503: "Service Unavailable — Zotero's servers are down or under maintenance.",
 };
 
+// An Error for a failed Zotero response: what the status means, Zotero's own
+// message, and the endpoint with the API key redacted. Carries .status (and
+// .zoteroMessage) so callers can tell a 404 from real failures.
 function buildApiError(url, status, statusText, bodyText) {
   const safeUrl = API_KEY ? url.split(API_KEY).join("***REDACTED***") : url;
 
@@ -128,6 +131,9 @@ function isNetworkError(err) {
   return err.name === "AbortError" || err.name === "TimeoutError";
 }
 
+// An Error for a request that never got an answer (connection refused, DNS,
+// TLS, timeout): which server, the likely cause and what to try; the API key
+// is redacted. Marked .networkError.
 function buildNetworkError(url, err, useLocal = USE_LOCAL) {
   const code = (err && err.cause && err.cause.code) || (err && err.code) || null;
   const detail = code || (err && err.message) || "unknown network error";
@@ -179,13 +185,62 @@ function buildNetworkError(url, err, useLocal = USE_LOCAL) {
   return out;
 }
 
-// fetch() with a readable error when the server cannot be reached at all.
+// Decision: every read of every tool keeps Zotero's rate limiting — after a
+//   'Backoff: <s>' header (on any response) no request for that many
+//   seconds, for the whole process; a 429 (too many requests) or 503
+//   (maintenance) is retried after 'Retry-After: <s>' or, without it, after
+//   1, 2, 4 s; after the 4th attempt the response goes to the caller, which
+//   reports it.
+// Why: Zotero asks clients to do so (Web API v3, Basics, "Rate Limiting",
+//   https://www.zotero.org/support/dev/web_api/v3/basics); ignoring it can
+//   lead to stricter throttling or a temporary block. The writes
+//   (zotero-write.js) follow the same rule, with the same 4 attempts. The
+//   local API doesn't rate-limit and sends none of these headers.
+// Alternatives: (a) only report the error (the model retries) — a Backoff on
+//   a successful response would go unnoticed; (b) handling it per tool — the
+//   same logic many times, and one tool's Backoff wouldn't hold back another.
+const RATE_LIMIT_ATTEMPTS = 4;
+let backoffUntil = 0; // shared by all requests of this process
+let pause = (ms) => new Promise((r) => setTimeout(r, ms));
+// For tests: replaces the waiting; returns the previous function.
+function setRateLimitPause(fn) {
+  const prev = pause;
+  pause = fn;
+  return prev;
+}
+
+// Seconds from a 'Backoff' or 'Retry-After' header, or null when it is
+// missing or not a non-negative number.
+function headerSeconds(res, name) {
+  const v = res && res.headers && typeof res.headers.get === "function" ? res.headers.get(name) : null;
+  const n = v === null || v === undefined ? NaN : Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+// fetch() for every request to Zotero: with the rate limiting above, and a
+// readable error when the server cannot be reached at all. Returns the
+// response; after the last attempt a 429/503 response is returned like any
+// other, and the caller reports it (buildApiError).
 async function zoteroFetch(url, options) {
-  try {
-    return await fetch(url, options);
-  } catch (err) {
-    if (isNetworkError(err)) throw buildNetworkError(url, err);
-    throw err;
+  for (let attempt = 1; ; attempt++) {
+    const wait = backoffUntil - Date.now();
+    if (wait > 0) await pause(wait);
+    let res;
+    try {
+      res = await fetch(url, options);
+    } catch (err) {
+      if (isNetworkError(err)) throw buildNetworkError(url, err);
+      throw err;
+    }
+    const backoff = headerSeconds(res, "Backoff");
+    if (backoff !== null) backoffUntil = Math.max(backoffUntil, Date.now() + backoff * 1000);
+    if ((res.status === 429 || res.status === 503) && attempt < RATE_LIMIT_ATTEMPTS) {
+      const retry = headerSeconds(res, "Retry-After");
+      if (res.body && typeof res.body.cancel === "function") await res.body.cancel().catch(() => {}); // free the connection
+      await pause(retry !== null ? retry * 1000 : 1000 * 2 ** (attempt - 1));
+      continue;
+    }
+    return res;
   }
 }
 
@@ -205,9 +260,11 @@ async function zoteroFetchRaw(path) {
   return res.json();
 }
 
-// Fetch scoped to one specific library. Throws an Error with a `.status`
-// property attached, so callers can distinguish "not in this library" (404)
-// from real failures (auth, network, etc.).
+// Fetch scoped to one specific library (type "users"/"groups"). Returns the
+// parsed JSON (with withTotal: {data, total, totalRaw}); the meta of child
+// items is evened out (sameMeta). Throws an Error with a `.status` property,
+// so callers can tell "not in this library" (404) from real failures (auth,
+// network, …).
 async function singleFetch(type, id, path, { withTotal = false } = {}) {
   const url = `${BASE_URL}/${type}/${encodeURIComponent(id)}${path}`;
   const headers = { Accept: "application/json" };
@@ -217,10 +274,22 @@ async function singleFetch(type, id, path, { withTotal = false } = {}) {
     const body = await res.text().catch(() => "");
     throw buildApiError(url, res.status, res.statusText, body);
   }
-  const data = await res.json();
+  const data = sameMeta(await res.json());
   if (!withTotal) return data;
   const rawHeader = res.headers && typeof res.headers.get === "function" ? res.headers.get("Total-Results") : null;
   return { data, total: parseTotalResults(res), totalRaw: rawHeader === undefined ? null : rawHeader };
+}
+
+// Removes meta.numChildren from attachments, notes and annotations, in place
+// (arrays keep their length). The local API gives them numChildren: 0, the
+// Web API leaves it out; results must be the same in both modes, and a child
+// item's child count says nothing useful.
+const CHILD_TYPES = new Set(["attachment", "note", "annotation"]);
+function sameMeta(data) {
+  for (const it of Array.isArray(data) ? data : [data]) {
+    if (it && it.meta && it.data && CHILD_TYPES.has(it.data.itemType)) delete it.meta.numChildren;
+  }
+  return data;
 }
 
 // Reads Zotero's `Total-Results` header ("the total number of results
@@ -237,6 +306,163 @@ function parseTotalResults(res) {
 }
 
 // ---------------------------------------------------------------------------
+// The trash
+//
+// Decision: one trash rule for both APIs and every tool — an item counts as
+//   in the trash when it is there itself, when its parent is, or (for an
+//   annotation) when the parent of its attachment is. Every listing leaves
+//   such items out; the children or annotations of a trashed item come back
+//   empty with a note; a lookup by key still answers and says so.
+// Why: results must not depend on the API. Zotero desktop's local API treats
+//   the children of a trashed item as trashed (its trash list holds them:
+//   1301 keys for DarTwin), the Web API doesn't (664 keys, only the items
+//   trashed themselves, and their children still come back in listings: 627
+//   notes and 10 attachments for DarTwin, 2026-11-30). A lookup by key
+//   answers on both, so it keeps answering.
+// Alternatives: (a) leave each API as it is and document it — different
+//   results for the same library, and the Web API hands out PDFs of trashed
+//   papers to the assessment; (b) only the assessment jobs follow the rule —
+//   the other tools would still differ.
+// How: the trash keys come from /items/trash?format=keys — all keys in one
+//   request; with If-Modified-Since-Version both APIs answer 304 while
+//   nothing changed, so a tool call usually costs one small request. Listings
+//   are filtered after all their pages are fetched (not inside singleFetch:
+//   the paging loops stop on a short page). Listings don't say how many
+//   items they left out: the local API never returns them, so a count would
+//   differ between the two modes.
+// ---------------------------------------------------------------------------
+
+// Cached trash state per library: "groups/6606399" → {version, keys: Set,
+// parents: Map attachment → parent, trashedChildren: Map parent → count}.
+const trashCache = new Map();
+
+// The URL form of a library type: "group"/"user" (as the tools take it) or
+// "groups"/"users" (as the URLs need it) → "groups"/"users".
+const urlType = (type) => normalizeType(type) || type;
+
+// The library's trash state (see trashCache), refreshed only when the
+// library changed (304 otherwise).
+// Decision (child counts): in Web mode the trash's attachments and notes are
+//   fetched too, with their parents, so that meta.numChildren can be
+//   corrected (correctChildCount).
+// Why: the Web API's numChildren still counts children trashed on their own
+//   (DarTwin 4LR5FVGG: 2, one of them a trashed attachment); the local API's
+//   doesn't (1). The Web API's trash lists exactly these children with their
+//   parent: one request (8 items for DarTwin; annotations can't be trashed on
+//   their own).
+// Alternatives: (a) per item, its children with includeTrashed=1, checked
+//   against the trash keys — one extra request per shown item; (b) the
+//   parents of all trash keys by itemKey — about 14 requests for DarTwin;
+//   (c) leave the difference documented.
+async function trashOf(type, id) {
+  const t = urlType(type);
+  const cacheKey = `${t}/${id}`;
+  const cached = trashCache.get(cacheKey);
+  const headers = {};
+  if (!USE_LOCAL && API_KEY) headers["Zotero-API-Key"] = API_KEY;
+  if (cached && cached.version) headers["If-Modified-Since-Version"] = cached.version;
+  const url = `${BASE_URL}/${t}/${encodeURIComponent(id)}/items/trash?format=keys`;
+  const res = await zoteroFetch(url, { headers });
+  if (res.status === 304 && cached) return cached;
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw buildApiError(url, res.status, res.statusText, body);
+  }
+  const text = await res.text();
+  const version = res.headers && typeof res.headers.get === "function" ? res.headers.get("Last-Modified-Version") : null;
+  const entry = { version: version || null, keys: new Set(text.split("\n").map((s) => s.trim()).filter(Boolean)), parents: new Map(), trashedChildren: new Map() };
+  if (!USE_LOCAL) {
+    for (let start = 0; ; start += 100) {
+      const pageUrl = `${BASE_URL}/${t}/${encodeURIComponent(id)}/items/trash?itemType=${encodeURIComponent("attachment || note")}&format=json&limit=100&start=${start}`;
+      const pr = await zoteroFetch(pageUrl, { headers: { Accept: "application/json", ...(API_KEY ? { "Zotero-API-Key": API_KEY } : {}) } });
+      if (!pr.ok) {
+        const body = await pr.text().catch(() => "");
+        throw buildApiError(pageUrl, pr.status, pr.statusText, body);
+      }
+      const page = await pr.json();
+      for (const it of page) {
+        const p = it && it.data && it.data.parentItem;
+        if (p) entry.trashedChildren.set(p, (entry.trashedChildren.get(p) || 0) + 1);
+      }
+      if (page.length < 100) break;
+    }
+  }
+  trashCache.set(cacheKey, entry);
+  return entry;
+}
+
+// Subtracts the item's children trashed on their own from its
+// meta.numChildren (see trashOf; nothing to subtract in local mode). Returns
+// the item, with a new meta object when the count changed.
+function correctChildCount(trash, item) {
+  const n = trash.trashedChildren && item && trash.trashedChildren.get(item.key);
+  if (n && item.meta && typeof item.meta.numChildren === "number") item.meta = { ...item.meta, numChildren: Math.max(0, item.meta.numChildren - n) };
+  return item;
+}
+
+// Makes sure the parents of these attachments are known (trash.parents) —
+// needed for annotations, whose parent is an attachment. Unknown ones are
+// asked by itemKey, 50 per request (Zotero's limit for itemKey), and kept
+// with the trash state until the library changes.
+async function attachmentParents(type, id, trash, attachmentKeys) {
+  const need = [...new Set(attachmentKeys)].filter((k) => !trash.parents.has(k));
+  for (let i = 0; i < need.length; i += 50) {
+    const batch = need.slice(i, i + 50);
+    const items = await singleFetch(urlType(type), id, `/items?itemKey=${batch.map(encodeURIComponent).join(",")}&itemType=-annotation&format=json&limit=100`);
+    for (const it of items) trash.parents.set(it.key, (it.data && it.data.parentItem) || null);
+    for (const k of batch) if (!trash.parents.has(k)) trash.parents.set(k, null);
+  }
+}
+
+// Why an item counts as in the trash: "itself" | "parent" | "attachment's
+// parent", or null when it doesn't. Synchronous: for annotations,
+// attachmentParents must have run.
+function trashReason(trash, item) {
+  if (!item) return null;
+  const d = item.data || {};
+  if (trash.keys.has(item.key) || d.deleted) return "itself";
+  if (d.parentItem && trash.keys.has(d.parentItem)) return "parent";
+  if (d.itemType === "annotation" && d.parentItem && trash.keys.has(trash.parents.get(d.parentItem))) return "attachment's parent";
+  return null;
+}
+
+// A listing without the items that count as in the trash, with corrected
+// child counts: {kept, inTrash}. inTrash is for tests only (see "Listings
+// don't say how many" above). known: items already fetched (e.g. the parent
+// of a children listing) — attachments among them and in the list give their
+// parents without a request.
+async function withoutTrash(type, id, items, known = []) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return { kept: list, inTrash: 0 };
+  const trash = await trashOf(type, id);
+  for (const it of [...known, ...list]) if (it && it.data && it.data.itemType === "attachment") trash.parents.set(it.key, it.data.parentItem || null);
+  const annParents = list.filter((it) => it.data && it.data.itemType === "annotation" && it.data.parentItem && !trash.keys.has(it.data.parentItem)).map((it) => it.data.parentItem);
+  if (annParents.length) await attachmentParents(type, id, trash, annParents);
+  const kept = list.filter((it) => !trashReason(trash, it)).map((it) => correctChildCount(trash, it));
+  return { kept, inTrash: list.length - kept.length };
+}
+
+// For a lookup by key: the note when the item counts as in the trash, or
+// null. Also corrects the item's child count (the item is shown).
+// One wording for every reason: the local API's trash list holds the children
+// of trashed items too, so "it is there" vs "its parent is there" would read
+// differently in the two modes.
+async function trashNote(type, id, item) {
+  const trash = await trashOf(type, id);
+  correctChildCount(trash, item);
+  const d = (item && item.data) || {};
+  if (d.itemType === "annotation" && d.parentItem) await attachmentParents(type, id, trash, [d.parentItem]);
+  const why = trashReason(trash, item);
+  if (!why) return null;
+  return `⚠️ '${item.key}' counts as in the Zotero trash (it, or the item it belongs to, is there). Listings leave it out.`;
+}
+
+// For tests: forgets the cached trash states.
+function clearTrashCache() {
+  trashCache.clear();
+}
+
+// ---------------------------------------------------------------------------
 // Library discovery
 // ---------------------------------------------------------------------------
 
@@ -248,13 +474,37 @@ let cachedLibrariesPromise = null; // Promise<[{ type, id, name }]>
 // key to ask about — see resolveAddedBy for how that case is reported.
 let keyOwner = null; // { id, username, displayName } | null
 
+// The API key's owner ({id, username, displayName}) or null (see keyOwner).
 function getKeyOwner() {
   return keyOwner;
 }
 
+// The libraries the MCP can read: [{type: "users"|"groups", id, name}] —
+// the user library first, then every group. Asked once per process (the
+// in-flight promise is shared; a failure is not cached).
 async function getAccessibleLibraries() {
   if (USE_LOCAL) {
-    return [{ type: "users", id: "0", name: "Local Zotero library" }];
+    // The local API knows the user library as /users/0 and lists the groups
+    // under /users/0/groups, as the Web API does under /users/<id>/groups —
+    // so both modes list the same libraries (only the user library's id
+    // differs: 0 here).
+    if (!cachedLibrariesPromise) {
+      cachedLibrariesPromise = (async () => {
+        const libs = [{ type: "users", id: "0", name: "My Library" }];
+        const url = `${BASE_URL}/users/0/groups`;
+        const res = await zoteroFetch(url, { headers: { Accept: "application/json" } });
+        if (!res.ok) {
+          const body = await res.text().catch(() => "");
+          throw buildApiError(url, res.status, res.statusText, body);
+        }
+        for (const g of await res.json()) libs.push({ type: "groups", id: String(g.id), name: (g.data && g.data.name) || null });
+        return libs;
+      })().catch((e) => {
+        cachedLibrariesPromise = null;
+        throw e;
+      });
+    }
+    return cachedLibrariesPromise;
   }
   // Cache the in-flight promise, not just the resolved value — if two tool
   // calls race on the very first invocation, both await the same request
@@ -294,6 +544,7 @@ async function inferType(id) {
   return match ? match.type : "groups";
 }
 
+// "user"/"group" (as the tools take it) → "users"/"groups" (URL form); anything else → null.
 function normalizeType(explicitType) {
   if (explicitType === "user") return "users";
   if (explicitType === "group") return "groups";
@@ -400,8 +651,8 @@ async function searchAcrossLibraries(queryString, explicitType, explicitId) {
   if (explicitId) {
     const trimmedId = explicitId.trim();
     const type = normalizeType(explicitType) || (await inferType(trimmedId));
-    const items = await singleFetch(type, trimmedId, `/items?${queryString}`);
-    return { items: items.map((it) => ({ ...it, _library: { type, id: trimmedId, name: null } })), errors: [] };
+    const { kept } = await withoutTrash(type, trimmedId, await singleFetch(type, trimmedId, `/items?${queryString}`));
+    return { items: kept.map((it) => ({ ...it, _library: { type, id: trimmedId, name: null } })), errors: [] };
   }
 
   const libs = await getAccessibleLibraries();
@@ -409,8 +660,8 @@ async function searchAcrossLibraries(queryString, explicitType, explicitId) {
   const errors = [];
   for (const lib of libs) {
     try {
-      const items = await singleFetch(lib.type, lib.id, `/items?${queryString}`);
-      for (const it of items) results.push({ ...it, _library: lib });
+      const { kept } = await withoutTrash(lib.type, lib.id, await singleFetch(lib.type, lib.id, `/items?${queryString}`));
+      for (const it of kept) results.push({ ...it, _library: lib });
     } catch (e) {
       // Record the failure instead of silently discarding it — a 403 (bad or
       // expired key) shouldn't masquerade as "no results found".
@@ -499,7 +750,8 @@ async function fetchIndexableAttachments(type, id) {
     if (page.length < pageSize) break;
     start += pageSize;
   }
-  return found;
+  // the trash rule: attachments of trashed items are left out too
+  return (await withoutTrash(type, id, found)).kept;
 }
 
 // Same "pinned vs. every accessible library" resolution used throughout
@@ -516,12 +768,11 @@ async function resolveTargetLibraries(explicitType, explicitId) {
   return getAccessibleLibraries();
 }
 
-// Audits every indexable attachment (PDF, HTML, plain text) in one library, sequentially (not
-// Promise.all'd) to avoid bursting Zotero's API with concurrent requests —
-// we've already hit its rate limiter once in this project from repeated
-// rapid calls. A single item-level failure (e.g. a transient error on one
-// /fulltext call) is recorded and skipped rather than aborting the whole
-// library's audit.
+// Audits every indexable attachment (PDF, HTML, plain text) in one library,
+// one /fulltext request after another (not in parallel), so a long audit
+// doesn't burst Zotero's API with requests. A single item-level failure (e.g.
+// a transient error on one /fulltext call) is recorded and skipped rather
+// than aborting the whole library's audit.
 //
 // stopAtFirstPartial (default true): the fix for a "partial" finding is
 // always the same — raise the full-text indexing limit in Zotero Desktop
@@ -568,6 +819,10 @@ async function auditOneLibrary(lib, { stopAtFirstPartial = true, checkImplausibl
   return { library: lib, results, stoppedEarly: false, totalAttachments: attachments.length };
 }
 
+// The index audit over one library or every accessible one:
+// {libraries: [auditOneLibrary result], stoppedEarly, librariesSkipped}. With
+// stopAtFirstPartial, further libraries are skipped once one has a partial
+// finding (the fix is the same).
 async function auditIndexCoverage(library_type, library_id, { stopAtFirstPartial = true, checkImplausible = true } = {}) {
   const targetLibs = await resolveTargetLibraries(library_type, library_id);
   const libraries = [];
@@ -583,6 +838,8 @@ async function auditIndexCoverage(library_type, library_id, { stopAtFirstPartial
   return { libraries, stoppedEarly, librariesSkipped: targetLibs.length - libraries.length };
 }
 
+// The index audit as readable text: per library the counts per status, the
+// worst-indexed and the implausible attachments, and what to do.
 function formatCoverageReport({ libraries, stoppedEarly, librariesSkipped }) {
   const sections = libraries.map(({ library, results, stoppedEarly: libStoppedEarly, totalAttachments }) => {
     const libLabel = library.name || `${library.type}/${library.id}`;
@@ -684,9 +941,12 @@ async function findItemsWithoutAttachmentsInLibrary(lib) {
   const pageSize = 100;
   const noAttachment = [];
   let start = 0;
+  // child counts without children trashed on their own (correctChildCount)
+  const trash = await trashOf(lib.type, lib.id);
   while (true) {
     const page = await singleFetch(lib.type, lib.id, `/items/top?format=json&limit=${pageSize}&start=${start}`);
-    for (const it of page) {
+    for (const raw of page) {
+      const it = correctChildCount(trash, raw);
       if (!it.data || it.data.itemType === "attachment" || it.data.itemType === "note") continue;
       const numChildren = (it.meta && it.meta.numChildren) || 0;
       const title = it.data.title || "(untitled)";
@@ -706,6 +966,7 @@ async function findItemsWithoutAttachmentsInLibrary(lib) {
   return noAttachment;
 }
 
+// Items without any attachment, per library: [{library, items: [{key, title}]}].
 async function findItemsWithoutAttachments(library_type, library_id) {
   const targetLibs = await resolveTargetLibraries(library_type, library_id);
   const libraries = [];
@@ -731,6 +992,7 @@ function filterUnindexed(auditResult) {
   }));
 }
 
+// The partially indexed attachments of an audit result, per library.
 function filterPartiallyIndexed(auditResult) {
   return auditResult.libraries.map(({ library, results }) => ({
     library,
@@ -768,6 +1030,8 @@ async function auditLibraryCompleteness(
   return result;
 }
 
+// The completeness audit as readable text: items without attachment, then the
+// index audit (filtered by checkNoIndex / checkPartial for display only).
 function formatCompletenessReport({ noAttachment, indexAudit }, { checkNoIndex = true, checkPartial = true } = {}) {
   const sections = [];
 
@@ -826,7 +1090,9 @@ async function resolveFullText(item_key, library_type, library_id) {
     return {
       status: "content",
       library,
-      content: data.content,
+      // the local API keeps a form feed between pages, the Web API gives a
+      // space there: a space in both modes
+      content: String(data.content).replace(/\f/g, " "),
       // Zotero reports how much of the source was actually indexed vs. how
       // much exists in total: indexedPages/totalPages for PDFs,
       // indexedChars/totalChars for text-based formats. Carrying these
@@ -894,6 +1160,9 @@ function indexingStatusLine({ indexedPages, totalPages, indexedChars, totalChars
   );
 }
 
+// resolveFullText's result as the text the tool returns: the indexing status
+// line (and a warning when the text isn't real language) before the text, or
+// an explanation when there is no index or no such item.
 function formatFullTextResult(result, item_key) {
   const libLabel = (lib) => lib.name || `${lib.type}/${lib.id}`;
   switch (result.status) {
@@ -947,6 +1216,8 @@ function formatFullTextResult(result, item_key) {
 const ANNOTATION_PAGE_SIZE = 100;
 const DEFAULT_MAX_ANNOTATIONS = 500;
 
+// An optional non-negative whole-number parameter: dflt when missing, the
+// value when valid, else an error naming the parameter.
 function resolveNonNegativeInt(value, paramName, dflt) {
   if (value === undefined) return dflt;
   if (!Number.isInteger(value) || value < 0) {
@@ -1124,6 +1395,8 @@ const CACHE_DIR = process.env.ZOTERO_MCP_CACHE || join(dirname(fileURLToPath(imp
 const PARSED_CACHE_SIZE = 3;
 const parsedCache = new Map();
 
+// Keeps a parsed document in the in-memory cache (the most recent
+// PARSED_CACHE_SIZE; the oldest is dropped and its PDF handle closed).
 function rememberParsed(key, entry) {
   parsedCache.delete(key);
   parsedCache.set(key, entry);
@@ -1141,6 +1414,7 @@ function rememberParsed(key, entry) {
 // file is written under a temporary name and then renamed, so a reader never
 // sees half a file; any failure just means no disk cache.
 const analysisFile = (md5, fp) => join(CACHE_DIR, `${md5}.a${fp}.json`);
+// The cached analysis of a file (by MD5 and analysis fingerprint), or null.
 function readAnalysis(md5, fp) {
   try {
     const f = analysisFile(md5, fp);
@@ -1151,6 +1425,7 @@ function readAnalysis(md5, fp) {
     return null;
   }
 }
+// Caches a file's analysis on disk (atomically; a failure only means no cache).
 function writeAnalysis(md5, fp, doc) {
   const f = analysisFile(md5, fp);
   const tmp = `${f}.${process.pid}.tmp`;
@@ -1167,8 +1442,14 @@ function writeAnalysis(md5, fp, doc) {
   }
 }
 
+// The first line of an error's message.
 const firstLine = (e) => String((e && e.message) || e).split("\n")[0];
 
+// An attachment's stored file: {item, library, bytes, notes} or {item,
+// library, unavailable: reason} (a link to a web page, or no stored file).
+// Downloaded from Zotero (the local API answers with a file: URL into local
+// storage); with cache, kept under its MD5 in CACHE_DIR. A downloaded file
+// whose MD5 differs from Zotero's gets a warning note.
 async function fetchAttachmentFile(attachmentKey, library_type, library_id, { cache = true } = {}) {
   const key = requireNonBlank(attachmentKey, "attachment_key");
   const { data: item, library } = await fetchAcrossLibraries(`/items/${encodeURIComponent(key)}?format=json`, library_type, library_id);
@@ -1333,11 +1614,14 @@ const pinnedLibrary = (lib) => ({ library_type: lib.type === "groups" ? "group" 
 function isbnSet(field) {
   return new Set(String(field || "").toUpperCase().replace(/(\d)[-\u2010-\u2013](?=[\dX])/g, "$1").match(/\b(?:97[89]\d{10}|\d{9}[\dX])\b/g) || []);
 }
+// Two titles equal when case, punctuation and spacing are ignored.
 const looseEq = (a, b) => String(a || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim() === String(b || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
-// The best readable attachment of an item: a stored PDF, else a web snapshot.
+// The best readable attachment of an item: a stored PDF, else a web snapshot
+// (children that count as in the trash are not considered). Returns {key,
+// title, contentType} or null.
 async function readableAttachment(parentKey, library) {
-  const children = await singleFetch(library.type, library.id, `/items/${encodeURIComponent(parentKey)}/children?format=json&limit=100`);
+  const { kept: children } = await withoutTrash(library.type, library.id, await singleFetch(library.type, library.id, `/items/${encodeURIComponent(parentKey)}/children?format=json&limit=100`));
   const atts = children.filter((c) => c.data && c.data.itemType === "attachment" && c.data.linkMode !== "linked_url");
   const pick = atts.find((c) => c.data.contentType === "application/pdf") || atts.find((c) => /html/i.test(c.data.contentType || ""));
   return pick ? { key: pick.key, title: pick.data.title || pick.data.filename || "", contentType: pick.data.contentType } : null;
@@ -1352,7 +1636,7 @@ async function findBookOf(section, library) {
     const k = String(uri).split("/").pop();
     try {
       const it = await singleFetch(library.type, library.id, `/items/${encodeURIComponent(k)}?format=json`);
-      if (it && it.data && it.data.itemType === "book") return { book: it, library, via: "Zotero 'Related' link" };
+      if (it && it.data && it.data.itemType === "book" && !(await trashNote(library.type, library.id, it))) return { book: it, library, via: "Zotero 'Related' link" };
     } catch {
       // related item not readable here
     }
@@ -1365,7 +1649,7 @@ async function findBookOf(section, library) {
     const params = new URLSearchParams({ itemType: "book", q: query, qmode: d.bookTitle ? "titleCreatorYear" : "everything", format: "json", limit: "25" });
     let books = [];
     try {
-      books = await singleFetch(lib.type, lib.id, `/items?${params}`);
+      books = (await withoutTrash(lib.type, lib.id, await singleFetch(lib.type, lib.id, `/items?${params}`))).kept;
     } catch {
       continue;
     }
@@ -1377,9 +1661,22 @@ async function findBookOf(section, library) {
   return null;
 }
 
+// What to read for an item key: the attachment itself, a parent's readable
+// attachment, or — for a book section without a file — its book's attachment
+// with the chapter to narrow to. Returns {attachmentKey, library, notes,
+// chapter?, resolvedFrom?}. An item that counts as in the trash is still read
+// (both APIs give it by key), with a note first.
 async function resolveReadable(itemKey, library_type, library_id) {
   const key = requireNonBlank(itemKey, "item_key");
   const { data: item, library } = await fetchAcrossLibraries(`/items/${encodeURIComponent(key)}?format=json`, library_type, library_id);
+  const target = await resolveReadableItem(key, item, library);
+  const inTrash = await trashNote(library.type, library.id, item);
+  if (inTrash) target.notes = [inTrash, ...target.notes];
+  return target;
+}
+
+// resolveReadable's work for an item already fetched.
+async function resolveReadableItem(key, item, library) {
   const d = item.data || {};
   if (d.itemType === "attachment") return { attachmentKey: key, library, notes: [] };
   const own = await readableAttachment(key, library);
@@ -1424,6 +1721,8 @@ function narrowToChapter(doc, chapter, notes) {
   return restrictDocument(doc, loc);
 }
 
+// The head of a document answer: attachment, library, source, reading order,
+// pages, tagged, two-column pages.
 function documentHead(attachmentKey, library, doc) {
   const out = { attachmentKey, library: libraryRef(library), source: doc.source, readingOrder: doc.readingOrder };
   if (doc.pages) out.pages = doc.pages;
@@ -1432,6 +1731,7 @@ function documentHead(attachmentKey, library, doc) {
   return out;
 }
 
+// A PNG as an MCP image content block.
 const imageBlock = (png) => ({ type: "image", data: png.toString("base64"), mimeType: "image/png" });
 
 // Resolves the `limit` search parameter, defaulting to 10. Validates
@@ -1656,8 +1956,12 @@ async function listItemsByAddedInLibrary(lib, filter, { itemType, topLevelOnly =
       throw new Error(`Unexpected response from ${lib.type}/${lib.id}${base}: expected a JSON array of items.`);
     }
     let pastLowerBound = false;
+    // the trash rule (with corrected child counts); the order checks below
+    // run on the rest
+    const notTrashed = new Map((await withoutTrash(lib.type, lib.id, page)).kept.map((it) => [it.key, it]));
     for (const raw of page) {
-      const it = { ...raw, _library: lib };
+      if (!notTrashed.has(raw.key)) continue;
+      const it = { ...notTrashed.get(raw.key), _library: lib };
       stats.scanned++;
       const ms = itemAddedMs(it);
       if (ms === null) {
@@ -1691,6 +1995,9 @@ async function listItemsByAddedInLibrary(lib, filter, { itemType, topLevelOnly =
   return { library: lib, items: kept, stats, hitLimit };
 }
 
+// list_items_by_added over one library or every accessible one: {libraries:
+// [per-library result], errors}. A pinned library that fails is the whole
+// answer (thrown); otherwise a failing library is listed in errors.
 async function listItemsByAdded(filter, { library_type, library_id, ...opts } = {}) {
   const targetLibs = await resolveTargetLibraries(library_type, library_id);
   const libraries = [];
@@ -1718,6 +2025,7 @@ function anyLibraryHitLimit(items, limit) {
   return [...perLib.values()].some((n) => n >= limit);
 }
 
+// The added-filter in words, for notes.
 function describeAddedFilter(filter) {
   if (!filter) return "no filter";
   const parts = [];
@@ -1807,6 +2115,7 @@ const CREATOR_ROLE_ORDER = [
   "bookAuthor", "reviewedAuthor",
 ];
 
+// Throws when 'creators' is neither an array nor null/undefined.
 function assertCreatorsArg(creators, fnName) {
   if (creators != null && !Array.isArray(creators)) {
     throw new TypeError(
@@ -1932,10 +2241,12 @@ const SOURCE_FIELDS = [
   "forumTitle", "encyclopediaTitle", "dictionaryTitle", "programTitle",
 ];
 
+// A tool answer with obj as JSON text.
 function jsonResult(obj) {
   return { content: [{ type: "text", text: JSON.stringify(obj) }] };
 }
 
+// True for a value worth showing: not undefined/null/"", not an empty array or object.
 function isFilled(v) {
   if (v === undefined || v === null || v === "") return false;
   if (Array.isArray(v)) return v.length > 0;
@@ -1991,6 +2302,7 @@ const POS_NOTE =
   "ℹ️ Pages without a printed page number (e.g. a cover, or a file without numbers) are given as 'pos. N' — " +
   "the N-th page of the file, the same number as page= in the link.";
 
+// A Zotero user object as {id, username, name?}, or null.
 function userRef(u) {
   if (!u || typeof u !== "object") return null;
   const ref = {};
@@ -2017,6 +2329,7 @@ function creatorsByRole(creators) {
   return out;
 }
 
+// An item's tags: their names, or {manual, automatic} with splitAutomatic.
 function tagsOf(d, { splitAutomatic = false } = {}) {
   const tags = Array.isArray(d.tags) ? d.tags : [];
   if (!splitAutomatic) return tags.map((t) => t.tag);
@@ -2049,6 +2362,7 @@ function propertyNames(item) {
   return [...Object.keys(COMPUTED_FIELDS), ...Object.keys(item.data || {}), ...Object.keys(item.meta || {})];
 }
 
+// The fields every item answer starts with: key, library, type, title.
 function itemHead(item) {
   const d = item.data || {};
   const head = { key: item.key, library: libraryRef(item._library), itemType: d.itemType };
@@ -2057,6 +2371,8 @@ function itemHead(item) {
   return head;
 }
 
+// An item for detail 'summary': head, creators by role, date, source, DOI,
+// abstract excerpt, tags, added (and by whom), child count.
 function itemSummaryJson(item) {
   const d = item.data || {};
   const meta = item.meta || {};
@@ -2105,6 +2421,8 @@ function itemAllJson(item) {
   return out;
 }
 
+// An item with only the requested fields: values found (computed, data, meta),
+// null for empty ones, and notInType for fields the item type doesn't have.
 function itemFieldsJson(item, fields) {
   const out = itemHead(item);
   const values = {};
@@ -2192,6 +2510,8 @@ function annotationJson(item, ctx = null) {
   return out;
 }
 
+// A child item for get_children: key, type and what identifies it (title,
+// file, content type, link mode, annotation type, note preview).
 function childJson(item) {
   const d = item.data || {};
   const out = { key: item.key, itemType: d.itemType };
@@ -2215,6 +2535,7 @@ function toNotes(text) {
     .filter(Boolean);
 }
 
+// The added-filter as JSON (ISO dates, the user), or null.
 function filterJson(filter) {
   if (!filter) return null;
   const out = {};
@@ -2224,6 +2545,8 @@ function filterJson(filter) {
   return out;
 }
 
+// list_items_by_added's answer: the filter, and per library its items and
+// the warnings that could make it incomplete.
 function listByAddedJson({ libraries, errors }, filter, { detail = "summary", fields = null, limit } = {}) {
   const out = {
     filter: filterJson(filter) || {},
@@ -2276,6 +2599,7 @@ const server = new McpServer({ name: "zotero-annotations", version: "2.0.0" });
 // (which is undocumented and can change with any SDK update).
 const toolSchemas = {};
 
+// Registers an MCP tool and remembers its input schema (for tests).
 function defineTool(name, config, handler) {
   toolSchemas[name] = config.inputSchema;
   return server.registerTool(name, config, handler);
@@ -2288,7 +2612,7 @@ defineTool(
     description:
       "Discover which libraries this API key can access: the personal 'My Library' " +
       "and every group (e.g. DarTwin) the key has permission to read. Useful for " +
-      "reference, though other tools no longer require a library_id at all — they " +
+      "reference — the other tools don't need a library_id: they " +
       "check every accessible library automatically by default. Returns JSON: " +
       "{mode, libraries: [{type, id, name}]}.",
     inputSchema: {},
@@ -2296,7 +2620,6 @@ defineTool(
   async () => {
     const libs = await getAccessibleLibraries();
     const out = { mode: USE_LOCAL ? "local" : "web", libraries: libs.map(libraryRef) };
-    if (USE_LOCAL) out.notes = ["Local mode only exposes the library currently open in the Zotero app."];
     return jsonResult(out);
   }
 );
@@ -2493,9 +2816,10 @@ defineTool(
     const key = requireNonBlank(item_key, "item_key");
     const fieldList = normalizeFieldList(fields);
     const { data, library } = await fetchAcrossLibraries(`/items/${encodeURIComponent(key)}?format=json`, library_type, library_id);
+    const inTrash = await trashNote(library.type, library.id, data);
     const item = { ...data, _library: library };
     const out = { item: itemJson(item, { detail: detail || "all", fields: fieldList }) };
-    const notes = [...(fields && detail ? ["ℹ️ 'fields' given — 'detail' was ignored."] : []), ...missingFieldNotes(fieldList, [item])];
+    const notes = [...(inTrash ? [inTrash] : []), ...(fields && detail ? ["ℹ️ 'fields' given — 'detail' was ignored."] : []), ...missingFieldNotes(fieldList, [item])];
     if (notes.length) out.notes = notes;
     return jsonResult(out);
   }
@@ -2591,7 +2915,8 @@ defineTool(
     const target = await resolveReadable(item_key, library_type, library_id);
     if (query === undefined && !outline && page === undefined && !target.chapter && target.attachmentKey === item_key.trim()) {
       const result = await resolveFullText(item_key, library_type, library_id);
-      return { content: [{ type: "text", text: formatFullTextResult(result, item_key) }] };
+      const text = formatFullTextResult(result, item_key);
+      return { content: [{ type: "text", text: target.notes.length ? `${target.notes.join("\n")}\n\n${text}` : text }] };
     }
     const key = target.attachmentKey;
     const loaded = await loadDocument(key, pinnedLibrary(target.library).library_type, pinnedLibrary(target.library).library_id, { source: source || "auto" });
@@ -2738,7 +3063,12 @@ defineTool(
       start: resolveNonNegativeInt(start, "start", 0),
       maxAnnotations: max_annotations === undefined ? DEFAULT_MAX_ANNOTATIONS : max_annotations,
     });
-    const { annotations, library } = result;
+    const { library } = result;
+    // the trash rule: an attachment that counts as in the trash has its
+    // annotations count as in the trash too — none are listed, with a note
+    const attachment = await singleFetch(library.type, library.id, `/items/${encodeURIComponent(attachment_key.trim())}?format=json`);
+    const attachmentInTrash = await trashNote(library.type, library.id, attachment);
+    const annotations = attachmentInTrash ? [] : result.annotations;
     annotations.sort((a, b) => {
       const sa = a.data.annotationSortIndex || "";
       const sb = b.data.annotationSortIndex || "";
@@ -2750,17 +3080,19 @@ defineTool(
       fetched: annotations.length,
       start: result.start,
     };
-    if (result.total !== null) status.total = result.total;
-    if (result.nextStart !== null) status.nextStart = result.nextStart;
-    if (result.headerIssue) status.countIssue = result.headerIssue;
+    if (result.total !== null && !attachmentInTrash) status.total = result.total;
+    if (result.nextStart !== null && !attachmentInTrash) status.nextStart = result.nextStart;
+    if (result.headerIssue && !attachmentInTrash) status.countIssue = result.headerIssue;
     const out = {
       library: libraryRef(library),
       attachmentKey: attachment_key.trim(),
       status,
-      notes: toNotes(annotationFetchStatus(result, attachment_key.trim())),
+      notes: attachmentInTrash ? [] : toNotes(annotationFetchStatus(result, attachment_key.trim())),
       annotations: annotations.map((a) => annotationJson(a, { library, attachmentKey: attachment_key.trim() })),
     };
-    if (annotations.length === 0) {
+    if (attachmentInTrash) {
+      out.notes.push(attachmentInTrash, "ℹ️ Its annotations count as in the trash too and are not listed.");
+    } else if (annotations.length === 0) {
       out.notes.push("ℹ️ No annotations: either there are none, or this key isn't a PDF attachment (try get_children first).");
     }
     return jsonResult(out);
@@ -2784,13 +3116,26 @@ defineTool(
   },
   async ({ item_key, library_type, library_id }) => {
     const key = requireNonBlank(item_key, "item_key");
-    const { data: children, library } = await fetchAcrossLibraries(
+    const { data: raw, library } = await fetchAcrossLibraries(
       `/items/${encodeURIComponent(key)}/children?format=json&limit=100`,
       library_type,
       library_id
     );
+    const notes = [];
+    if (raw.length >= 100) notes.push("⚠️ Only the first 100 children are listed.");
+    // the trash rule: the children of an item that counts as in the trash
+    // count as in the trash too — none are listed, with a note
+    const parent = await singleFetch(library.type, library.id, `/items/${encodeURIComponent(key)}?format=json`);
+    const parentInTrash = await trashNote(library.type, library.id, parent);
+    let children;
+    if (parentInTrash) {
+      children = [];
+      notes.push(parentInTrash, "ℹ️ Its child items count as in the trash too and are not listed.");
+    } else {
+      children = (await withoutTrash(library.type, library.id, raw, [parent])).kept;
+    }
     const out = { library: libraryRef(library), parentKey: key, count: children.length, children: children.map(childJson) };
-    if (children.length >= 100) out.notes = ["⚠️ Only the first 100 children are listed."];
+    if (notes.length) out.notes = notes;
     return jsonResult(out);
   }
 );
@@ -2888,7 +3233,9 @@ defineTool(
         itemType: item_type,
         ...(locale ? { locale } : {}),
         fields: shape(fieldsList, "field"),
-        creatorTypes: shape(creatorTypes, "creatorType"),
+        // the primary creator type first, the others by name — the Web API's
+        // order; the local API gives another one
+        creatorTypes: shape([...creatorTypes.slice(0, 1), ...creatorTypes.slice(1).sort((x, y) => x.creatorType.localeCompare(y.creatorType))], "creatorType"),
         alsoAccepted: { computed: Object.keys(COMPUTED_FIELDS), meta: "any meta property Zotero returns, e.g. numChildren, parsedDate, creatorSummary" },
       });
     }
@@ -2961,9 +3308,12 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // else Zotero's default.
 const ZOTERO_DATA_DIR = process.env.ZOTERO_DATA_DIR || join(homedir(), "Zotero");
 
-// The file of an attachment for the assessment: from Zotero's local storage
-// when it is there with Zotero's MD5, else downloaded — never from a cache.
-async function assessmentFile(att) {
+// The file of an attachment for the assessment: {bytes, source: 'local' |
+// 'download'} or {unavailable: reason}. From Zotero's local storage when it
+// is there with Zotero's MD5, else downloaded — never from a cache, so every
+// run analyses the file as it is now. zotero(fn): the Zotero slots
+// (jobs.js) — only the download takes one.
+async function assessmentFile(att, zotero = (fn) => fn()) {
   const d = att.data || {};
   if (d.filename && /^[A-Z0-9]{8}$/.test(att.key)) {
     const local = join(ZOTERO_DATA_DIR, "storage", att.key, d.filename);
@@ -2972,51 +3322,142 @@ async function assessmentFile(att) {
       if (!d.md5 || createHash("md5").update(bytes).digest("hex") === d.md5) return { bytes, source: "local" };
     }
   }
-  const f = await fetchAttachmentFile(att.key, att.library.type, att.library.id, { cache: false });
+  const f = await zotero(() => fetchAttachmentFile(att.key, att.library.type, att.library.id, { cache: false }));
   if (f.unavailable) return { unavailable: f.unavailable };
   return { bytes: f.bytes, source: "download" };
 }
 
-// The PDF attachments of the job's input, in one library.
-async function assessmentAttachments({ library, itemKeys, collection, tag, all }) {
+// The PDF attachments of an assessment job's input, in one library, and the
+// MCP's notes for them: {attachments: [{key, library, data}], markers:
+// attachment key → marker of the MCP's note (with the MD5 of the file it was
+// written for and the note's key)}. input: {library: {type: "group"|"user",
+// id}, itemKeys?, collection?, tag?, all?}. zotero(fn) runs each request in
+// one of the Zotero slots, so independent requests run in parallel.
+// A PDF without a parent item (standalone) is handed on — the job reports and
+// skips it. An item key the library doesn't have fails the job. Items that
+// count as in the trash are left out (the trash rule), an item key of such an
+// item too.
+//
+// Decision: only what the input names is fetched —
+//   item keys: /items?itemKey=… (50 keys per request, without annotations,
+//     every page); an attachment is taken as it is, a parent item stands for
+//     its PDF attachments;
+//   collection: its top-level items; tag: the items carrying it;
+//   then /items/<parent>/children once per parent: the PDFs of a parent named
+//     in the input, and the MCP's note next to each PDF;
+//   all: the library's attachments and notes as listings.
+// Why: listing the whole library costs about 45 s on DarTwin (1151
+//   attachments in 12 pages, 638 notes in 7, one page after another) also for
+//   20 keys; by key, 20 PDFs take about 3 s, 100 about 6 s (Web API).
+// Alternatives: (a) list the whole library and filter — see Why; (b) one
+//   request per item key — 20 requests where one does.
+// Decision: itemKey asks with itemType=-annotation and reads every page.
+// Why: the local API also returns the annotations of the attachments named
+//   (20 keys → 51 items), the Web API only the keys named; with one page of
+//   100, named keys could drop off and be reported as missing.
+const ITEM_KEYS_PER_REQUEST = 50; // Zotero Web API v3: itemKey takes up to 50 keys
+// Decision: above NOTES_LISTING_FROM_PARENTS parents, the MCP's notes come
+//   from the library's note listing (its pages in parallel), and /children is
+//   asked only for parents whose PDFs are needed.
+// Why: /children costs ~0.11 s per parent with 4 slots (40 parents 4.0–5.2 s,
+//   99 parents 10.3 s); 100 keys with the note listing (638 notes, 7 pages)
+//   took 5.7–6.1 s in all — break-even about 50 parents (DarTwin, Web API,
+//   2026-11-30). A library with many more notes shifts it: the listing grows
+//   with the notes, /children doesn't.
+// Alternatives: (a) always /children — grows with the input; (b) always the
+//   note listing — a fixed cost even for a handful of keys.
+const NOTES_LISTING_FROM_PARENTS = 50;
+// A PDF the assessment can read: a stored PDF attachment (not a link to a
+// web page).
+const isAssessablePdf = (it) => it.data && it.data.itemType === "attachment" && it.data.contentType === "application/pdf" && it.data.linkMode !== "linked_url";
+async function assessmentAttachments({ library, itemKeys, collection, tag, all }, zotero = (fn) => fn()) {
   // library.type is "group"/"user" (as the tools and zotero-write.js take it); the
   // URL paths of this file use "groups"/"users"
   const type = normalizeType(library.type);
   const { id } = library;
-  const pdfs = (await fetchIndexableAttachments(type, id)).filter((a) => a.data.contentType === "application/pdf" && a.data.linkMode !== "linked_url");
-  if (all) return pdfs.map((a) => ({ key: a.key, library, data: a.data }));
-  const keys = new Set();
-  const parents = new Set();
-  const take = (it) => (it.data.itemType === "attachment" ? keys.add(it.key) : parents.add(it.key));
-  for (const k of itemKeys || []) take(await singleFetch(type, id, `/items/${encodeURIComponent(requireNonBlank(k, "item key"))}?format=json`));
+  const get = (path, opts) => zotero(() => singleFetch(type, id, path, opts));
+  // All pages of a listing. Decision: the first page gives the total
+  // (Total-Results), the other pages are then fetched in parallel through the
+  // slots; without the header, page by page. Why: one page after another,
+  // DarTwin's attachments took 32.5 s; in parallel the whole listing (`all`)
+  // takes about 11 s (Web API). Alternative: page by page always — see Why.
   const paged = async (path) => {
-    for (let start = 0; ; start += 100) {
-      const page = await singleFetch(type, id, `${path}${path.includes("?") ? "&" : "?"}format=json&limit=100&start=${start}`);
-      page.forEach(take);
-      if (page.length < 100) break;
+    const url = (start) => `${path}${path.includes("?") ? "&" : "?"}format=json&limit=100&start=${start}`;
+    const first = await get(url(0), { withTotal: true });
+    const out = [...first.data];
+    if (first.total !== null) {
+      const starts = [];
+      for (let start = 100; start < first.total; start += 100) starts.push(start);
+      for (const page of await Promise.all(starts.map((st) => get(url(st))))) out.push(...page);
+      return out;
     }
+    for (let start = 100, last = first.data; last.length === 100; start += 100) {
+      last = await get(url(start));
+      out.push(...last);
+    }
+    return out;
   };
-  if (collection) await paged(`/collections/${encodeURIComponent(collection)}/items/top`);
-  if (tag) await paged(`/items?tag=${encodeURIComponent(tag)}`);
-  return pdfs.filter((a) => keys.has(a.key) || parents.has(a.data.parentItem)).map((a) => ({ key: a.key, library, data: a.data }));
-}
-
-// The MCP's assessment notes of a library: attachment key → marker (from the
-// marker line; notes without it are skipped). One request per 100 notes.
-async function assessmentNoteMarkers(library) {
-  const type = normalizeType(library.type);
-  const out = new Map();
-  for (let start = 0; ; start += 100) {
-    const page = await singleFetch(type, library.id, `/items?itemType=note&format=json&limit=100&start=${start}`);
-    for (const n of page) {
-      const m = parseMarker(n.data && n.data.note);
-      if (m && !out.has(m.attachmentKey)) out.set(m.attachmentKey, m);
+  const markersOf = (notes, markers) => {
+    for (const n of notes) {
+      if (!n.data || n.data.itemType !== "note") continue;
+      const m = parseMarker(n.data.note);
+      if (m && !markers.has(m.attachmentKey)) markers.set(m.attachmentKey, { ...m, noteKey: n.key });
     }
-    if (page.length < 100) break;
+    return markers;
+  };
+  const hand = (list) => list.map((a) => ({ key: a.key, library, data: a.data }));
+  const trash = await zotero(() => trashOf(type, id));
+  const notTrashed = (list) => list.filter((it) => !trashReason(trash, it));
+
+  if (all) {
+    const [atts, notes] = await Promise.all([paged("/items?itemType=attachment"), paged("/items?itemType=note")]);
+    return { attachments: hand(notTrashed(atts.filter(isAssessablePdf))), markers: markersOf(notTrashed(notes), new Map()) };
   }
-  return out;
+
+  const named = [];
+  const keys = [...new Set((itemKeys || []).map((k) => requireNonBlank(k, "item key")))];
+  const batches = [];
+  for (let i = 0; i < keys.length; i += ITEM_KEYS_PER_REQUEST) batches.push(keys.slice(i, i + ITEM_KEYS_PER_REQUEST));
+  // itemType=-annotation: the local API also returns the annotations of the
+  // attachments named (20 keys gave 51 items), the Web API only the keys
+  // named — both now give the same, and every page is read
+  for (const items of await Promise.all(batches.map((b) => paged(`/items?itemKey=${b.map(encodeURIComponent).join(",")}&itemType=-annotation`)))) named.push(...items);
+  const missing = keys.filter((k) => !named.some((it) => it.key === k) && !trash.keys.has(k));
+  if (missing.length) throw new Error(`Not in library ${id}: ${missing.join(", ")}.`);
+  if (collection) named.push(...(await paged(`/collections/${encodeURIComponent(collection)}/items/top`)));
+  if (tag) named.push(...(await paged(`/items?tag=${encodeURIComponent(tag)}`)));
+
+  const pdfs = new Map(); // key → item
+  const parentsWanted = new Set(); // parents named in the input: all their PDFs
+  for (const it of notTrashed(named)) {
+    const d = it.data || {};
+    if (d.itemType === "attachment") {
+      if (isAssessablePdf(it)) pdfs.set(it.key, it);
+    } else if (d.itemType !== "note" && d.itemType !== "annotation") parentsWanted.add(it.key);
+  }
+  // children once per parent: PDFs of the parents named, notes for every
+  // PDF — or, for many parents, the notes from the library's note listing
+  // (a few pages in parallel) and children only where PDFs are needed
+  const parents = new Set(parentsWanted);
+  for (const it of pdfs.values()) if (it.data.parentItem) parents.add(it.data.parentItem);
+  const listNotes = parents.size > NOTES_LISTING_FROM_PARENTS;
+  const markers = new Map();
+  const [notes] = await Promise.all([
+    listNotes ? paged("/items?itemType=note") : null,
+    ...[...parents]
+      .filter((p) => !listNotes || parentsWanted.has(p))
+      .map(async (p) => {
+        const children = notTrashed(await paged(`/items/${encodeURIComponent(p)}/children`));
+        if (parentsWanted.has(p)) for (const c of children) if (isAssessablePdf(c)) pdfs.set(c.key, c);
+        if (!listNotes) markersOf(children, markers);
+      }),
+  ]);
+  if (notes) markersOf(notTrashed(notes), markers);
+  return { attachments: hand(notTrashed([...pdfs.values()])), markers };
 }
 
+// The one job manager of this MCP, created on first use, wired to the
+// listing, file, index and write functions of this file.
 let jobManager = null;
 function jobs() {
   if (!jobManager) {
@@ -3025,7 +3466,6 @@ function jobs() {
       dir: CACHE_DIR,
       deps: {
         listAttachments: assessmentAttachments,
-        listNoteMarkers: assessmentNoteMarkers,
         getFile: assessmentFile,
         getIndex: async (att) => {
           const r = await resolveFullText(att.key, att.library.type, att.library.id);
@@ -3064,7 +3504,18 @@ defineTool(
       tag: z.string().optional().describe("A tag: the PDFs of the items (or attachments) carrying it."),
       all: z.boolean().optional().describe("Every PDF attachment of the library."),
       dryRun: z.boolean().optional().describe("Analyse and report only, write nothing. Default: true."),
-      concurrency: z.number().int().min(1).max(4).optional().describe("Worker threads (1–4). Default: ZOTERO_CONCURRENCY, else 2."),
+      concurrency: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .describe(
+          "Worker threads for the analysis: from 1 to the machine's physical CPU cores (assessment_job status reports them " +
+            "as physicalCores and the limit as maxConcurrency; logical cores if the physical ones can't be found out). Each " +
+            "worker analyses one PDF at a time on one core, so more workers than physical cores only share cores — higher " +
+            "values are refused. Default: ZOTERO_CONCURRENCY, else 2. Zotero requests are limited separately to 4 at a time " +
+            "(Zotero's rule), however many workers run."
+        ),
       recheck: z.boolean().optional().describe("Also assess attachments this build already assessed (skipped by default: same build, same result). Default: false."),
     },
   },
@@ -3123,6 +3574,11 @@ export {
   buildNetworkError,
   isNetworkError,
   zoteroFetch,
+  setRateLimitPause,
+  trashOf,
+  withoutTrash,
+  trashNote,
+  clearTrashCache,
   normalizeType,
   inferType,
   isBlank,

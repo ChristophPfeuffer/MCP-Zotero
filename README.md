@@ -48,8 +48,11 @@ Downloads: only the build for this system, SHA-256 verified, no admin rights.
    `install.json` (writing assessment runs need code that is in git, see below);
 4. writes the Claude Desktop entry `zotero` (Windows: via
    `%LOCALAPPDATA%\node-wrapper\node-wrapper.cmd`; macOS: absolute Node path),
-   adding `ZOTERO_CONCURRENCY` (2) and `ZOTERO_DATA_DIR` (`~/Zotero`, if it has
-   a `storage` folder) when missing — values you set by hand are kept.
+   setting `ZOTERO_CONCURRENCY` (automatic: half the physical CPU cores, at
+   least 1, at most a quarter of the memory at 300 MB per worker; when the
+   entry already has another value, both are shown and you choose — Enter takes
+   the automatic one) and adding `ZOTERO_DATA_DIR` (`~/Zotero`, if it has a
+   `storage` folder) when missing — a value you set is kept.
 
 Every file and the Claude Desktop entry are compared first: unchanged ones are
 left alone, and you're only asked when something would change. The Claude
@@ -117,7 +120,23 @@ as a background job inside the MCP (one unit per PDF attachment):
   marker; PDFs without a finding have no note, there only `recheck` helps).
 - **Files:** read from Zotero's local storage (`ZOTERO_DATA_DIR/storage`) when
   they are there with Zotero's MD5, else downloaded — never from a cache.
-- **Analysis** in `ZOTERO_CONCURRENCY` worker threads (default 2, at most 4).
+- **Analysis** in `ZOTERO_CONCURRENCY` worker threads (set by the installer, see
+  above; 2 when it is missing; per job
+  `concurrency`), at most the machine's physical CPU cores (logical cores if
+  the physical ones can't be found out): each worker analyses one PDF at a
+  time on one core, more workers only share cores. `assessment_job` reports
+  `physicalCores` and the limit `maxConcurrency`.
+- **Job files** (`CACHE_DIR/jobs`) of finished jobs are removed 7 days after
+  they finished, checked whenever a job starts; interrupted jobs and jobs
+  waiting for a decision stay.
+- **Zotero requests** of a job (download, full-text index, notes, tags) share 4
+  slots, however many workers run: Zotero asks clients to make "no more than 4
+  concurrent requests" ([Web API v3, Rate Limiting](https://www.zotero.org/support/dev/web_api/v3/basics)).
+  Loading, analysis and follow-up run as stages; between loading and analysis
+  at most as many PDFs wait as there are workers.
+- **Rate limiting on reads:** every Web API read of every tool keeps Zotero's
+  `Backoff` header (no requests for that long) and retries a `429`/`503` after
+  `Retry-After` or with exponential backoff (4 attempts), as writes do.
 - **Writing runs** need `ZOTERO_WRITE=true`, an API key with write access to
   the library (checked via `/keys/current`), and code that is in git (a git
   checkout without changes to the program files, or an installed copy whose
@@ -408,6 +427,63 @@ Checks on every page and on the count:
 - missing or non-numeric `Total-Results` → always named in the status block
 
 `get_children` keeps its single request of up to 100 children.
+
+## Local API vs Web API
+
+The MCP reads either through the Web API (`api.zotero.org`, `ZOTERO_LOCAL=false`)
+or through Zotero desktop's local API (`http://127.0.0.1:23119/api`,
+`ZOTERO_LOCAL=true`, Zotero must be running). Results and procedure are meant to
+be the same; where the two APIs answer differently, the MCP evens it out. Checked
+against both on 2026-11-30 (group DarTwin):
+
+- **Trash.** The local API treats the children of a trashed item (its
+  attachments, notes, annotations) as trashed: listings leave them out, and its
+  `/items/trash` lists them (1301 keys for DarTwin). The Web API only treats
+  items trashed themselves that way (664 keys) and still lists their children
+  (627 notes and 10 attachments of trashed items). The MCP applies one rule to
+  both: an item counts as in the trash when it is there itself, its parent is,
+  or — for an annotation — the parent of its attachment is. Every listing of
+  every tool leaves such items out (without a count: the local API never
+  returns them, a count would differ); the children or annotations of a trashed
+  item come back empty with a note; a lookup by key (`item_metadata`,
+  `item_fulltext`, `get_document_element`) still answers and says that the item
+  counts as in the trash. The trash keys come from `/items/trash?format=keys`
+  (one request; with `If-Modified-Since-Version` both APIs answer `304` while
+  nothing changed).
+- **`itemKey=`.** The local API also returns the annotations of the
+  attachments named (20 keys → 51 items); the Web API only the keys named. The
+  MCP asks with `itemType=-annotation` (both understand the negation) and reads
+  every page.
+- **Libraries.** The local API knows the user library as `/users/0` (the Web
+  API by the key owner's ID) and lists the groups under `/users/0/groups`;
+  `list_libraries` lists the same libraries in both modes.
+- **Files.** The local API answers a file download with a redirect to a
+  `file:` URL in local storage; the MCP reads it from there. Assessment jobs
+  read local storage first anyway.
+- **Rate limiting.** Only the Web API rate-limits (`Backoff`, `Retry-After`,
+  429); the local API sends none of these headers. Zotero's rule of at most 4
+  concurrent requests is a Web API rule; the MCP keeps it in both modes (the
+  assessment jobs are CPU-bound either way).
+- **Full text.** The local API keeps a form feed between pages, the Web API
+  gives a space there; the MCP gives a space in both modes.
+- **Item fields.** The Web API lists an item type's creator types with the
+  primary one first and the others by name, the local API in another order;
+  `list_item_fields` gives the Web API's order in both modes.
+- **Child count of child items.** For attachments, notes and annotations the
+  local API gives `meta.numChildren: 0`, the Web API none; left out in both.
+- **Child count of parent items.** The Web API's `meta.numChildren` still
+  counts children trashed on their own (DarTwin 4LR5FVGG: 2, one of them a
+  trashed attachment; locally 1). Its trash lists exactly these with their
+  parent (`/items/trash?itemType=attachment || note`, one request, 8 items
+  for DarTwin; the local trash also lists the children of trashed items);
+  in Web mode the MCP subtracts them, cached like the trash keys.
+- **Writes** always go through the Web API: the local API is read-only.
+- **Not evened out:**
+  - *Added by.* The local API returns no `meta.createdByUser`: `addedBy` is
+    missing in local mode, and an `added_by` filter says so instead of matching.
+    The data isn't there to even this out.
+  - *Annotations.* DarTwin had 570 annotations locally and 569 on the Web API
+    (2026-11-30); not explained.
 
 ## Tests
 

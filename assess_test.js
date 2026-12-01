@@ -4,12 +4,13 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import * as D from "./document.js";
 import { assessment, assessmentInput } from "./assess.js";
-import { createJobManager, previousAssessment, noteMismatch, clampConcurrency } from "./jobs.js";
+import { createJobManager, previousAssessment, noteMismatch, checkConcurrency, defaultConcurrencyFrom, workerLimit, createLimiter, physicalCores, detectPhysicalCores, countFromCpuinfo, JOB_RETENTION_DAYS, ZOTERO_MAX_CONCURRENT_REQUESTS } from "./jobs.js";
 import { buildInfo } from "./build-info.js";
 import { codeHash } from "./zotero-write.js";
 import * as F from "./analysis-fingerprint.js";
@@ -108,9 +109,338 @@ function manager(z, files, { build = { commit: "3de21eb" }, dir } = {}) {
   });
 }
 
-test("jobs: previousAssessment reads the MCP's own tags; concurrency is clamped to 1–4", () => {
+test("jobs: previousAssessment reads the MCP's own tags", () => {
   assert.deepEqual(previousAssessment([{ tag: "text:ocr" }, { tag: "MCP-build:3de21eb" }, { tag: "text: mine" }, { tag: "other" }]), { build: "3de21eb", values: ["ocr"] });
-  assert.deepEqual([clampConcurrency(0), clampConcurrency("3"), clampConcurrency(9), clampConcurrency(undefined)], [2, 3, 4, 2]);
+});
+
+test("jobs: the worker count is a whole number from 1 to the machine's physical cores (logical ones if unknown) — more is refused; a ZOTERO_CONCURRENCY above it falls back to the limit with a note", () => {
+  const eight = workerLimit(8, 16);
+  assert.deepEqual(eight, { max: 8, basis: "physical cores" });
+  assert.deepEqual(workerLimit(null, 16).max, 16, "physical cores unknown: the logical ones");
+  assert.deepEqual([checkConcurrency(1, eight), checkConcurrency("3", eight), checkConcurrency(8, eight)], [1, 3, 8]);
+  assert.throws(() => checkConcurrency(9, eight), /more than this machine's 8 physical cores/);
+  assert.throws(() => checkConcurrency(0, eight), /whole number of at least 1/);
+  assert.throws(() => checkConcurrency(2.5, eight), /whole number of at least 1/);
+  assert.deepEqual(defaultConcurrencyFrom("3", eight), { value: 3, note: null });
+  assert.deepEqual(defaultConcurrencyFrom("32", eight), { value: 8, note: "ZOTERO_CONCURRENCY=32 is more than this machine's 8 physical cores — using 8 workers." });
+  assert.equal(defaultConcurrencyFrom(undefined, eight).value, 2);
+  assert.match(defaultConcurrencyFrom(undefined, eight).note, /not set/);
+  assert.equal(defaultConcurrencyFrom(undefined, workerLimit(1, 2)).value, 1, "the default 2 never exceeds the machine");
+  assert.equal(defaultConcurrencyFrom("x", eight).value, 2);
+});
+
+test("physical cores: asked from the operating system per platform; null when it can't be found out", () => {
+  const calls = [];
+  const run = (out) => (cmd, args) => (calls.push([cmd, args.at(-1)]), out);
+  assert.equal(detectPhysicalCores({ platform: "win32", run: run("8\r\n") }), 8);
+  assert.match(calls[0][0], /powershell/);
+  assert.match(calls[0][1], /Win32_Processor.*NumberOfCores -Sum/);
+  assert.equal(detectPhysicalCores({ platform: "darwin", run: run("10\n") }), 10);
+  assert.deepEqual(calls[1], ["sysctl", "hw.physicalcpu"]);
+  // Linux: 2 sockets × 2 cores, each core with 2 threads → 4 physical cores
+  const cpuinfo = [0, 1].flatMap((p) => [0, 1].flatMap((c) => [0, 1].map(() => `processor\t: x\nphysical id\t: ${p}\ncore id\t\t: ${c}\n`))).join("\n");
+  assert.equal(countFromCpuinfo(cpuinfo), 4);
+  assert.equal(detectPhysicalCores({ platform: "linux", readFile: () => cpuinfo }), 4);
+  assert.equal(detectPhysicalCores({ platform: "win32", run: () => { throw new Error("no powershell"); } }), null);
+  assert.equal(detectPhysicalCores({ platform: "win32", run: run("") }), null);
+  assert.equal(detectPhysicalCores({ platform: "sunos" }), null);
+  const here = physicalCores();
+  assert.ok(here === null || (Number.isInteger(here) && here > 0), String(here));
+});
+
+test("jobs: Zotero's limit is 4 concurrent requests; the limiter never runs more at once and keeps the order of arrival", async () => {
+  assert.equal(ZOTERO_MAX_CONCURRENT_REQUESTS, 4);
+  const lim = createLimiter(4);
+  let active = 0;
+  let peak = 0;
+  const started = [];
+  const task = (i) =>
+    lim.run(async () => {
+      started.push(i);
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 5 + (i % 3)));
+      active--;
+      if (i === 7) throw new Error("boom");
+      return i;
+    });
+  const results = await Promise.allSettled(Array.from({ length: 20 }, (_, i) => task(i)));
+  assert.equal(peak, 4);
+  assert.deepEqual(started, Array.from({ length: 20 }, (_, i) => i), "first come, first served");
+  assert.equal(results[7].status, "rejected", "an error frees the slot and reaches the caller");
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 19);
+});
+
+// A stand-in for assess-worker.js: answers with a fixed analysis result after
+// a short delay (the test is about the stages, not about pdf.js).
+// Each worker that starts adds a line to started.log, each PDF a worker
+// receives a line to received.log.
+const receivedBy = (dir) => {
+  try {
+    return readFileSync(join(dir, "received.log"), "utf8").split("\n").filter(Boolean).length;
+  } catch {
+    return 0;
+  }
+};
+function fakeWorker(dir, input, ms = 15) {
+  writeFileSync(join(dir, "input.json"), JSON.stringify(input));
+  const file = join(dir, "fake-worker.mjs");
+  writeFileSync(
+    file,
+    `import { parentPort } from "node:worker_threads";
+import { readFileSync, appendFileSync } from "node:fs";
+appendFileSync(new URL("./started.log", import.meta.url), "w\\n");
+const input = JSON.parse(readFileSync(new URL("./input.json", import.meta.url), "utf8"));
+parentPort.on("message", ({ id }) => {
+  appendFileSync(new URL("./received.log", import.meta.url), "p\\n");
+  setTimeout(() => parentPort.postMessage({ id, ok: true, ms: ${ms}, input }), ${ms});
+});
+parentPort.postMessage({ ready: true });
+`
+  );
+  return pathToFileURL(file);
+}
+
+test("jobs: 12 workers, still at most 4 Zotero requests at once; loading waits for the workers (bounded buffer); a local file takes no slot", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jobs-"));
+  try {
+    const input = assessmentInput(docOf([page(0, Array(40).fill(SENT))]));
+    const keys = Array.from({ length: 40 }, (_, i) => `P${String(i).padStart(7, "0")}`);
+    const z = fakeZotero(keys.map((k) => att(k)));
+    let active = 0;
+    let peak = 0;
+    let loaded = 0;
+    let peakBuffered = 0;
+    const request = async (fn) => {
+      active++;
+      peak = Math.max(peak, active);
+      try {
+        await new Promise((r) => setTimeout(r, 3));
+        return await fn();
+      } finally {
+        active--;
+      }
+    };
+    // wrap every writer call as a counted Zotero request
+    for (const name of ["setTextTags", "upsertNote", "removeNote"]) {
+      const f = z.writer[name];
+      z.writer[name] = (...a) => request(() => f(...a));
+    }
+    let localReadsInSlot = 0;
+    const m = createJobManager({
+      dir,
+      concurrency: "12",
+      cores: () => 12,
+      workerUrl: fakeWorker(dir, input),
+      deps: {
+        listAttachments: z.listAttachments,
+        getFile: async (a, zotero) => {
+          const i = keys.indexOf(a.key);
+          let f;
+          // every 4th file is local: no Zotero slot; the others are downloaded through a slot
+          if (i % 4 === 0) {
+            const before = active;
+            f = { bytes: new Uint8Array(8), source: "local" };
+            if (active !== before) localReadsInSlot++;
+          } else f = await zotero(() => request(async () => ({ bytes: new Uint8Array(8), source: "download" })));
+          loaded++;
+          peakBuffered = Math.max(peakBuffered, loaded - receivedBy(dir));
+          return f;
+        },
+        getIndex: () => request(async () => null),
+        writer: z.writer,
+        build: { commit: "3de21eb" },
+        fingerprint: async () => "a1b2c3d4",
+      },
+    });
+    const j = await m.start({ library: LIB, all: true }, { dryRun: false });
+    assert.equal(j.concurrency, 12);
+    await m.settled(j.jobId);
+    const s = m.status(j.jobId, { detail: true });
+    assert.equal(s.state, "done", JSON.stringify(s.failed || s.error));
+    assert.deepEqual(s.counts, { done: 40 });
+    assert.equal(peak, 4, "never more than Zotero's 4 concurrent requests, with 12 workers");
+    assert.equal(localReadsInSlot, 0);
+    assert.equal(s.items.filter((u) => u.file === "local").length, 10);
+    // at most 12 in the buffer, plus at most 12 on their way to a worker (sent, not yet received)
+    assert.ok(peakBuffered <= 24, `loaded but not yet received by a worker: at most 24, got ${peakBuffered}`);
+    const order = z.writes.filter((x) => (x.kind === "remove" && x.key === keys[5]) || (x.kind === "tags" && x.updates[0].key === keys[5])).map((x) => x.kind);
+    assert.deepEqual(order, ["remove", "tags"], "still: the note first, the tags last");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("jobs: every worker count from 1 to the physical cores works — as many workers run, every PDF the same result, at most 4 Zotero requests; one more is refused", async () => {
+  const cores = physicalCores() || 4;
+  const counts = Array.from({ length: cores }, (_, i) => i + 1);
+  const units = cores + 3;
+  const input = assessmentInput(docOf([page(0, Array(40).fill(SENT)), page(1, Array(40).fill(SENT), "GlyphLessFont")]));
+  const keys = Array.from({ length: units }, (_, i) => `V${String(i).padStart(7, "0")}`);
+  const results = {};
+  for (const n of counts) {
+    const dir = mkdtempSync(join(tmpdir(), "jobs-"));
+    try {
+      const z = fakeZotero(keys.map((k) => att(k)));
+      let active = 0;
+      let peak = 0;
+      const m = createJobManager({
+        dir,
+        concurrency: "2",
+        cores: () => cores,
+        workerUrl: fakeWorker(dir, input, 5),
+        deps: {
+          listAttachments: z.listAttachments,
+          getFile: (a, zotero) =>
+            zotero(async () => {
+              peak = Math.max(peak, ++active);
+              await new Promise((r) => setTimeout(r, 2));
+              active--;
+              return { bytes: new Uint8Array(8), source: "download" };
+            }),
+          getIndex: async () => null,
+          writer: z.writer,
+          build: { commit: "3de21eb" },
+          fingerprint: async () => "a1b2c3d4",
+        },
+      });
+      const j = await m.start({ library: LIB, all: true }, { dryRun: true, concurrency: n });
+      assert.equal(j.concurrency, n);
+      assert.equal(j.physicalCores, cores, "the job reports the physical cores next to its worker count");
+      await m.settled(j.jobId);
+      const s = m.status(j.jobId, { detail: true });
+      assert.deepEqual(s.counts, { done: units }, `${n} workers`);
+      assert.equal(readFileSync(join(dir, "started.log"), "utf8").trim().split("\n").length, n, `${n} workers started`);
+      assert.ok(peak <= 4, `${n} workers: ${peak} downloads at once`);
+      results[n] = Object.fromEntries(s.items.map((u) => [u.key, u.values.join("+")]));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  for (const n of counts) assert.deepEqual(results[n], results[1], `${n} workers: the same result for every PDF as 1 worker`);
+  assert.equal(results[1][keys[0]], "plausible+ocr");
+  const dir = mkdtempSync(join(tmpdir(), "jobs-"));
+  try {
+    const z = fakeZotero([]);
+    const m = createJobManager({ dir, cores: () => cores, deps: { listAttachments: z.listAttachments, getFile: async () => ({}), getIndex: async () => null, writer: z.writer, build: { commit: "3de21eb" }, fingerprint: async () => "a1b2c3d4" } });
+    await assert.rejects(m.start({ library: LIB, all: true }, { dryRun: true, concurrency: cores + 1 }), new RegExp(`more than this machine's ${cores} physical cores`));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("jobs: the buffer holds at most as many PDFs as workers — with 1 slow worker, loading stays one PDF ahead", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jobs-"));
+  try {
+    const input = assessmentInput(docOf([page(0, Array(40).fill(SENT))]));
+    const keys = Array.from({ length: 10 }, (_, i) => `Q${String(i).padStart(7, "0")}`);
+    const z = fakeZotero(keys.map((k) => att(k)));
+    let loaded = 0;
+    let peakBuffered = 0;
+    const m = createJobManager({
+      dir,
+      concurrency: "1",
+      workerUrl: fakeWorker(dir, input, 30),
+      deps: {
+        listAttachments: z.listAttachments,
+        getFile: async () => {
+          loaded++;
+          peakBuffered = Math.max(peakBuffered, loaded - receivedBy(dir));
+          return { bytes: new Uint8Array(8), source: "local" };
+        },
+        getIndex: async () => null,
+        writer: z.writer,
+        build: { commit: "3de21eb" },
+        fingerprint: async () => "a1b2c3d4",
+      },
+    });
+    const j = await m.start({ library: LIB, all: true }, { dryRun: true });
+    await m.settled(j.jobId);
+    assert.deepEqual(m.status(j.jobId).counts, { done: 10 });
+    // the buffer holds 1; one more may be on its way to the worker (sent, not yet received)
+    assert.ok(peakBuffered <= 2, `loaded but not yet received by the worker: at most 2, got ${peakBuffered}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("jobs: a worker never waits for the follow-up — it hands its result on and takes the next PDF, even while Zotero doesn't answer", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jobs-"));
+  try {
+    const input = assessmentInput(docOf([page(0, Array(40).fill(SENT))]));
+    const keys = Array.from({ length: 12 }, (_, i) => `W${String(i).padStart(7, "0")}`);
+    const z = fakeZotero(keys.map((k) => att(k)));
+    // the index requests are held until the single worker has received every
+    // PDF: if the worker waited for the follow-up, this would never happen
+    let release;
+    const gate = new Promise((r) => (release = r));
+    const poll = setInterval(() => receivedBy(dir) === keys.length && release(), 5);
+    const timeout = setTimeout(() => release("timeout"), 5000);
+    let outcome = null;
+    const m = createJobManager({
+      dir,
+      concurrency: "1",
+      workerUrl: fakeWorker(dir, input, 5),
+      deps: {
+        listAttachments: z.listAttachments,
+        getFile: async () => ({ bytes: new Uint8Array(8), source: "local" }),
+        getIndex: async () => {
+          outcome = (await gate) || outcome || "released";
+          return null;
+        },
+        writer: z.writer,
+        build: { commit: "3de21eb" },
+        fingerprint: async () => "a1b2c3d4",
+      },
+    });
+    const j = await m.start({ library: LIB, all: true }, { dryRun: true });
+    await m.settled(j.jobId);
+    clearInterval(poll);
+    clearTimeout(timeout);
+    assert.equal(outcome, "released", "all 12 PDFs analysed while the first follow-up was still waiting for Zotero");
+    assert.deepEqual(m.status(j.jobId).counts, { done: 12 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("jobs: cancel — no new PDFs start, loaded but unanalysed ones go back to 'pending', resume finishes them", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jobs-"));
+  try {
+    const input = assessmentInput(docOf([page(0, Array(40).fill(SENT))]));
+    const keys = Array.from({ length: 12 }, (_, i) => `C${String(i).padStart(7, "0")}`);
+    const z = fakeZotero(keys.map((k) => att(k)));
+    let m;
+    let jobId;
+    let calls = 0;
+    m = createJobManager({
+      dir,
+      concurrency: "2",
+      workerUrl: fakeWorker(dir, input, 20),
+      deps: {
+        listAttachments: z.listAttachments,
+        getFile: async () => {
+          if (++calls === 3) m.cancel(jobId);
+          return { bytes: new Uint8Array(8), source: "local" };
+        },
+        getIndex: async () => null,
+        writer: z.writer,
+        build: { commit: "3de21eb" },
+        fingerprint: async () => "a1b2c3d4",
+      },
+    });
+    jobId = (await m.start({ library: LIB, all: true }, { dryRun: true })).jobId;
+    await m.settled(jobId);
+    const s = m.status(jobId);
+    assert.equal(s.state, "cancelled");
+    assert.ok(!s.counts.running, "nothing left 'running'");
+    assert.ok(s.counts.pending >= 9, JSON.stringify(s.counts));
+    m.resume(jobId);
+    await m.settled(jobId);
+    assert.deepEqual(m.status(jobId).counts, { done: 12 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("jobs: a writing run needs code from git; a dry run doesn't", async () => {
@@ -214,6 +544,31 @@ test("jobs: a job that was running when the MCP stopped shows 'interrupted' and 
   }
 });
 
+test("jobs: starting a job removes the files of finished jobs older than 7 days; interrupted jobs, jobs waiting for a decision and recent ones stay", async () => {
+  assert.equal(JOB_RETENTION_DAYS, 7);
+  const dir = mkdtempSync(join(tmpdir(), "jobs-"));
+  try {
+    mkdirSync(join(dir, "jobs"), { recursive: true });
+    const put = (id, state, finished) => writeFileSync(join(dir, "jobs", `${id}.json`), JSON.stringify({ id, created: finished, finished, state, input: {}, library: LIB, units: [] }));
+    put("2026-11-01-aaaaaa", "done", "2026-11-01T10:00:00Z");
+    put("2026-11-02-bbbbbb", "cancelled", "2026-11-02T10:00:00Z");
+    put("2026-11-03-cccccc", "failed", "2026-11-03T10:00:00Z");
+    put("2026-11-04-dddddd", "interrupted", "2026-11-04T10:00:00Z");
+    put("2026-11-05-eeeeee", "needs-decision", "2026-11-05T10:00:00Z");
+    put("2026-11-28-ffffff", "done", "2026-11-28T10:00:00Z");
+    writeFileSync(join(dir, "jobs", "broken.json"), "{not json");
+    const z = fakeZotero([]);
+    const m = createJobManager({ dir, now: () => new Date("2026-11-30T12:00:00Z"), cores: () => 4, deps: { listAttachments: z.listAttachments, getFile: async () => ({}), getIndex: async () => null, writer: z.writer, build: { commit: "3de21eb" }, fingerprint: async () => "a1b2c3d4" } });
+    const j = await m.start({ library: LIB, all: true }, { dryRun: true });
+    await m.settled(j.jobId);
+    const left = readdirSync(join(dir, "jobs")).sort();
+    assert.deepEqual(left, ["2026-11-04-dddddd.json", "2026-11-05-eeeeee.json", "2026-11-28-ffffff.json", `${j.jobId}.json`, "broken.json"].sort());
+    assert.ok(m.status(j.jobId).notes.includes("Removed the files of 3 finished job(s) older than 7 days."));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // --- build-info.js ------------------------------------------------------------------
 
 test("buildInfo: a git checkout needs committed program files; an installed copy needs install.json with commit and unchanged code", () => {
@@ -269,11 +624,13 @@ test("noteMismatch: a note of the MCP must name the build of the tags and the fi
   assert.deepEqual(noteMismatch({ commit: "c2821bc", md5: "f".repeat(32) }, { build: "c2821bc", md5 }), { md5: { note: "f".repeat(32), file: md5 } }, "the file changed since the note");
 });
 
-test("jobs: a note that doesn't match the tags is reported (also in a dry run)", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
+test("jobs: a note that doesn't match the tags is reported (also in a dry run) — from the note found while preparing, no request of its own", { skip: !hasPdfjs && "pdfjs-dist not installed here" }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "jobs-"));
   try {
     const z = fakeZotero([att("OCRPDF01", { tags: [{ tag: "text:plausible" }, { tag: "MCP-build:1a6df17" }] })]);
-    z.writer.inspectNote = async () => ({ key: "NOTE0001", marker: { commit: "c2821bc", md5: "0123456789abcdef0123456789abcdef" } });
+    const listed = z.listAttachments;
+    z.listAttachments = async () => ({ attachments: await listed(), markers: new Map([["OCRPDF01", { attachmentKey: "OCRPDF01", noteKey: "NOTE0001", commit: "c2821bc", md5: "0123456789abcdef0123456789abcdef" }]]) });
+    z.writer.inspectNote = async () => assert.fail("no extra request for the note");
     const m = manager(z, { OCRPDF01: { bytes: F.realPdfs().ocr, source: "local" } }, { dir });
     const j = await m.start({ library: LIB, all: true }, { dryRun: true });
     await m.settled(j.jobId);
@@ -311,8 +668,7 @@ test("jobs: an attachment of this build is assessed again when its file changed 
       dir,
       concurrency: "1",
       deps: {
-        listAttachments: z.listAttachments,
-        listNoteMarkers: async () => new Map([["CHANGED1", { md5: "f".repeat(32) }], ["SAMEFILE", { md5: "2".repeat(32) }]]),
+        listAttachments: async () => ({ attachments: await z.listAttachments(), markers: new Map([["CHANGED1", { md5: "f".repeat(32) }], ["SAMEFILE", { md5: "2".repeat(32) }]]) }),
         getFile: async (a) => files[a.key],
         getIndex: async () => null,
         writer: z.writer,

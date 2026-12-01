@@ -15,6 +15,8 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { codeHash, CODE_FILES } from "./zotero-write.js";
 
+// The running build: {commit, code, source: 'git' | 'install'} or {commit:
+// null, code, reason} (see above). git(args) is replaceable for tests.
 function buildInfo(dir, { git = (args) => spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", windowsHide: true }) } = {}) {
   const code = codeHash(dir);
   if (existsSync(join(dir, ".git"))) {

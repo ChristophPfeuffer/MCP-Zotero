@@ -62,6 +62,8 @@ function writePdf(pages, { width = 600, height = 800 } = {}) {
 
 const HELVETICA = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
 const GLYPHLESS = "<< /Type /Font /Subtype /Type1 /BaseFont /GlyphLessFont >>";
+// PDF content-stream helpers for the generated test PDFs: one text line;
+// n body lines from BODY.
 const tj = (font, size, x, y, s, mode = 0) => `BT /${font} ${size} Tf ${mode} Tr ${x} ${y} Td (${s}) Tj ET`;
 const BODY = [
   "The digital twin of a production system is kept in step with the physical system,",
@@ -70,6 +72,8 @@ const BODY = [
 ];
 const bodyLines = (font, x, y0, n, mode = 0) => Array.from({ length: n }, (_, i) => tj(font, 10, x, y0 - i * 12, BODY[i % 3], mode));
 
+// The generated test PDFs (two columns, table, OCR layer, scan, Type 3 font):
+// {name: bytes}.
 function realPdfs() {
   const twoColumns = writePdf([
     {
@@ -144,6 +148,8 @@ function patchProcs(pdf, procs) {
 
 // --- reader output built by hand ------------------------------------------------
 
+// Raw-page helpers for the fixtures that bypass pdf.js: a text run; text as
+// shifted glyph ids; text with a substitution cipher; a page.
 const run = (str, x, y, w, size = 10, font = "Times", extra = {}) => ({ str, x, y, w, size, font, ...extra });
 const glyphIds = (s) => [...s].map((ch) => (ch === " " ? " " : String.fromCharCode(ch.charCodeAt(0) - 29))).join("");
 const shift3 = (t) => t.replace(/[a-z]/gi, (c) => String.fromCharCode(((c.charCodeAt(0) - (c <= "Z" ? 65 : 97) + 3) % 26) + (c <= "Z" ? 65 : 97)));
@@ -155,6 +161,8 @@ const SENTENCES = [
   "digital twin workshop production and the interaction mechanism between the various systems.",
 ];
 
+// The raw-page fixtures (glyph ids, substituted text, symbols, stray
+// characters): {name: pages}.
 function rawFixtures() {
   const shifted = (p) =>
     page(p, [
@@ -200,6 +208,7 @@ async function fingerprintResults(readPdf, closePdf) {
   return out;
 }
 
+// The fingerprint: 8 hex digits of SHA-1 over the results.
 const hashOf = (results) => createHash("sha1").update(JSON.stringify(results)).digest("hex").slice(0, 8);
 
 let memo = null;

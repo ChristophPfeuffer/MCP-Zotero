@@ -13,6 +13,7 @@ import { inflateRawSync } from "node:zlib";
 const require = createRequire(import.meta.url);
 
 let pdfjsPromise = null;
+// pdf.js, loaded on first use (a failed load is not cached).
 function loadPdfjs() {
   if (!pdfjsPromise) {
     pdfjsPromise = import("pdfjs-dist/legacy/build/pdf.mjs").catch((e) => {
@@ -24,6 +25,8 @@ function loadPdfjs() {
 }
 
 let canvasPromise = null;
+// The canvas library for rendering page images, loaded on first use (a
+// failed load is not cached).
 function loadCanvas() {
   if (!canvasPromise) {
     canvasPromise = import("@napi-rs/canvas").catch((e) => {
@@ -46,6 +49,8 @@ const mul = (m, n) => [
   m[0] * n[4] + m[2] * n[5] + m[4],
   m[1] * n[4] + m[3] * n[5] + m[5],
 ];
+// Geometry: a point through a transform matrix; the bounding box of a
+// transformed rectangle; a box's area; whether two boxes are within gap.
 const apply = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
 function boxOf(m, x0, y0, x1, y1) {
   const pts = [apply(m, x0, y0), apply(m, x1, y0), apply(m, x0, y1), apply(m, x1, y1)];
@@ -56,6 +61,7 @@ function boxOf(m, x0, y0, x1, y1) {
 const area = (b) => Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
 const near = (a, b, gap) => !(a[2] + gap < b[0] || b[2] + gap < a[0] || a[3] + gap < b[1] || b[3] + gap < a[1]);
 
+// Merges boxes that are within gap of each other until none are.
 function mergeBoxes(boxes, gap) {
   const out = boxes.map((b) => [...b]);
   let changed = true;
@@ -292,6 +298,7 @@ function snapshotHtml(bytes, filename) {
   return files[main].toString("utf8");
 }
 
+// An HTML snapshot parsed into a tree (parse5, loaded on first use).
 async function parseHtml(html) {
   let parse5;
   try {

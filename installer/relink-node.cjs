@@ -34,6 +34,7 @@ const WRAPPER_FILE = "node-wrapper.cmd";
 // Windows paths compare case-insensitively; win32 path functions understand
 // both / and \, so they work for macOS and Windows paths alike.
 const same = (a, b) => typeof a === "string" && typeof b === "string" && path.win32.normalize(a).toLowerCase() === path.win32.normalize(b).toLowerCase();
+// An absolute path to a node / node.exe binary?
 const isNodeBinary = (p) => typeof p === "string" && path.win32.isAbsolute(p) && ["node", "node.exe"].includes(path.win32.basename(p).toLowerCase());
 
 // True if `target` (a node binary path) should be replaced.
@@ -48,6 +49,7 @@ function entriesToRelink(config, oldPaths, newPath, exists = fs.existsSync) {
   return Object.keys(servers).filter((name) => isOld(servers[name] && servers[name].command, oldPaths, newPath, exists));
 }
 
+// The config with the named entries' command set to newPath.
 function relinked(config, names, newPath) {
   const mcpServers = { ...config.mcpServers };
   for (const name of names) mcpServers[name] = { ...mcpServers[name], command: newPath };
@@ -80,6 +82,8 @@ function parseArgs(argv) {
   return { newPath, oldPaths };
 }
 
+// Relinks the entries in Claude Desktop's config that use an old Node binary
+// (see the header).
 function main() {
   const { newPath, oldPaths } = parseArgs(process.argv.slice(2));
   const configPath = lib.resolveConfigPath(lib.candidateConfigPaths()).path;

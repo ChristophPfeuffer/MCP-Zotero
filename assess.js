@@ -15,6 +15,7 @@ const CLASS_TEXT = {
   repaired: "characters decoded from glyph ids (fonts without Unicode mapping)",
   "image-only": "no usable text layer — read these pages from the page image",
 };
+// A share as a percentage with one decimal.
 const pct = (x) => `${Math.round(x * 1000) / 10}%`;
 
 // The part of an analysed document the assessment needs (what a worker sends

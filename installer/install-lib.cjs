@@ -98,6 +98,7 @@ function stripQuotes(s) {
   return t;
 }
 
+// A yes/no answer (y, yes, j, ja); empty = the default.
 function isYes(answer, defaultYes) {
   const a = String(answer).trim().toLowerCase();
   if (a === "") return defaultYes;
@@ -238,6 +239,7 @@ function writeIfChanged(file, content) {
   return "created";
 }
 
+// Copies a file only if the content differs (see writeIfChanged).
 function copyIfChanged(src, dst) {
   return writeIfChanged(dst, fs.readFileSync(src));
 }
@@ -513,6 +515,7 @@ async function chooseVault(prompter, { remembered = null, vaults, log = out, exi
   return vault;
 }
 
+// A file's text, or "" when it can't be read.
 function readTextOrEmpty(file) {
   try {
     return fs.readFileSync(file, "utf8");
@@ -538,6 +541,9 @@ function readTextOrEmpty(file) {
 // since those arguments would be concatenated unescaped.
 const SAFE_NPM_ARG = /^[A-Za-z0-9:=._@/-]+$/;
 
+// How to run npm: {command, args, shell} — npm-cli.js next to this Node
+// binary when it is there (no shell), else npm itself (on Windows through
+// the shell; the arguments are checked against SAFE_NPM_ARG).
 function npmInvocation(args, { platform = process.platform, execPath = process.execPath, exists = fs.existsSync } = {}) {
   const p = platform === "win32" ? path.win32 : path.posix;
   const cliCandidates =

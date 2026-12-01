@@ -14,6 +14,30 @@ import { deflateRawSync } from "node:zlib";
 import * as E from "./pdf-engine.js";
 
 const realFetch = globalThis.fetch;
+
+// The MCP asks for the trash (/items/trash?format=keys) before it filters a
+// listing. Every fake fetch of these tests answers that request with the
+// keys in fakeTrash (empty unless a test sets it), so the fakes need not
+// know about it.
+let fakeTrash = [];
+// Web mode also asks the trash for attachments and notes trashed on their
+// own (to correct meta.numChildren): answered with fakeTrashChildren.
+let fakeTrashChildren = [];
+// Local mode asks the local API for the groups (/users/0/groups) when it
+// lists the libraries; answered with none unless a test turns this off.
+let stubLocalGroups = true;
+let assignedFetch = realFetch;
+const trashAwareFetch = async (url, opts) =>
+  stubLocalGroups && String(url) === "http://127.0.0.1:23119/api/users/0/groups"
+    ? { ok: true, status: 200, statusText: "", headers: { get: () => null }, json: async () => [], text: async () => "[]" }
+    : String(url).includes("/items/trash?format=keys")
+    ? !/\/(users|groups)\/[^/]+\/items\/trash\?format=keys$/.test(String(url))
+      ? Promise.reject(new Error(`malformed trash request: ${url}`))
+      : { ok: true, status: 200, statusText: "", headers: { get: () => null }, text: async () => fakeTrash.join(String.fromCharCode(10)), json: async () => fakeTrash }
+    : String(url).includes("/items/trash?itemType=")
+    ? { ok: true, status: 200, statusText: "", headers: { get: () => null }, json: async () => fakeTrashChildren, text: async () => JSON.stringify(fakeTrashChildren) }
+    : assignedFetch(url, opts);
+Object.defineProperty(globalThis, "fetch", { configurable: true, get: () => trashAwareFetch, set: (f) => { assignedFetch = f; } });
 test.afterEach(() => {
   globalThis.fetch = realFetch;
 });

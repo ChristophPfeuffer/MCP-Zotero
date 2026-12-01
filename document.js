@@ -62,6 +62,8 @@ const ACCENT_BEFORE_LETTER = new RegExp(`(^|[\\p{L}\\s])\\s?([${ACCENT_CLASS}])\
 // and put in front of it (as in Zotero's index: "J ́er").
 const COMBINING_BEFORE_LETTER = /(^|[\p{L}\s])\s([̀-ͯ])(\p{L})/gu;
 
+// Text as it should read: ligatures resolved, accents that the PDF placed
+// before their letter joined to it (see the tables above).
 function normalizeText(s) {
   if (!s) return s;
   let t = s.replace(/[ﬀ-ﬆ]/g, (c) => LIGATURES[c]);
@@ -265,6 +267,8 @@ const COLUMN_LINE_MIN = 0.2;
 // ≤ 0.07, single-column pages ≥ 0.12.
 const GUTTER_CROSSING_MAX = 0.1;
 const COLUMN_MIN_LINES = 5;
+// The text runs of a page grouped into lines (top to bottom, left to right),
+// each split where a gap suggests a column gutter (see the constants above).
 function lineSegments(rs) {
   const lines = [];
   for (const r of [...rs].sort((a, b) => b.y - a.y || a.x - b.x)) {
@@ -341,12 +345,13 @@ const EDGE_MAX_LINES = 2;
 const EDGE_GAP = 1.5; // × normal line spacing
 const EDGE_ZONE = 0.25; // share of the page height at the top and at the bottom
 // Lines in the outermost EDGE_BAND of the page are edge lines in any case
-// (as before the relative rule): watermarks and multi-line feet such as
+// (independent of the relative rule): watermarks and multi-line feet such as
 // "Licensed to … / Order … / Single user licence …" sit there.
 const EDGE_BAND = 0.08;
 // A line that is only a page number may sit a little further in (chapter
 // openings): LONE_NUMBER_BAND.
 const LONE_NUMBER_BAND = 0.1;
+// Marks a page's running heads and feet (see the comment above EDGE_MAX_LINES).
 function markEdgeLines(p) {
   const all = [...(p.lines || []), ...(p.footnotes || [])].filter((l) => typeof l.y === "number");
   for (const l of all) {
@@ -593,6 +598,9 @@ function pageCoverage(box, pageW, pageH) {
 }
 const PAGE_SIZED = 0.85;
 
+// The page's elements (figures, tables, text boxes) from its images and
+// drawings, as described above pageCoverage; text inside a figure or table
+// belongs to it and leaves the flow.
 function attachElements(page, graphics) {
   const elements = [];
   for (const g of graphics) {
@@ -656,6 +664,8 @@ function attachCaptions(page, elements) {
 
 const NUMBERED_HEADING = /^((\d+(\.\d+){0,4}\.?)|([IVXLC]+\.)|([A-Z]\.))\s+\S/;
 
+// A heading's level: from its numbering ("2.3" → 2; a Roman numeral → 1, a
+// single letter → 2), else from its size (well above the body size → 1).
 function headingLevel(line, bodySize) {
   const m = line.text.match(/^(\d+(?:\.\d+)*)\.?\s/);
   if (m) return m[1].split(".").length;
@@ -668,6 +678,8 @@ function headingLevel(line, bodySize) {
   return line.size > bodySize * 1.3 ? 1 : 2;
 }
 
+// Is this line a heading? (The rules follow in the code: length, ending,
+// caption, numbering, size and style against the body text.)
 function isHeading(line, prev, page) {
   const t = line.text;
   if (t.length > 120 || TERMINAL.test(t) && !/^\d/.test(t)) return false;
@@ -763,6 +775,8 @@ function blocksFromPages(pages) {
   return reorderFootnotes(blocks);
 }
 
+// Moves each footnote behind the paragraph that was open where it was found
+// (see the call above).
 function reorderFootnotes(blocks) {
   const out = [];
   const pending = [];
@@ -792,6 +806,7 @@ function reorderFootnotes(blocks) {
 // ---------------------------------------------------------------------------
 
 const ROMAN = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 };
+// The value of a Roman numeral (any case), or null if it isn't one.
 function romanValue(s) {
   const u = s.toUpperCase();
   if (!/^[IVXLCDM]+$/.test(u)) return null;
@@ -833,6 +848,9 @@ function numberingReadings(text) {
   return out;
 }
 
+// Levels of numbered headings from their numbering sequences (1, 2 … / A, B
+// … / I, II …): a heading continuing an open sequence keeps its level, a new
+// scheme opens one level deeper.
 function assignHeadingLevels(blocks) {
   const stack = []; // open sequences: {scheme, last}
   for (const b of blocks) {
@@ -1043,6 +1061,7 @@ function indexAssessment(content) {
   return plausibilityVerdict(textPlausibility(content));
 }
 
+// A share as a percentage with one decimal.
 const pct = (x) => `${Math.round(x * 1000) / 10}%`;
 
 // 0-based positions → "5–39, 41, 43–48" (pages of the file, counted from 1).
@@ -1168,6 +1187,8 @@ const SHIFT_RAW_VOWEL_MAX = 0.2; // shifted text keeps vowels only where "^bflr"
 const SHIFT_MIN_WORDS = 30;
 const SHIFT_STOPWORD_SHARE = 0.1; // decoded text of all candidate fonts together
 
+// Text whose characters are glyph ids decoded back (+GLYPH_SHIFT within
+// GLYPH_ASCII_MIN…MAX); whitespace stays, everything else becomes U+FFFD.
 function decodeGlyphIds(str) {
   let out = "";
   for (const ch of str) {
@@ -1179,6 +1200,7 @@ function decodeGlyphIds(str) {
   return out;
 }
 
+// {letters, share}: how many Latin letters, and the share of vowels among them.
 function vowelShare(text) {
   const letters = String(text).match(/[A-Za-z]/g) || [];
   const vowels = letters.filter((ch) => /[aeiouAEIOU]/.test(ch)).length;
@@ -1231,6 +1253,7 @@ function decodeShiftedFonts(rawPages) {
   return { fonts: [...fonts], before: before.stopwordShare, after: after.stopwordShare };
 }
 
+// The note for fonts whose text was decoded from glyph ids.
 function decodedFontsNote(dec) {
   const names = dec.fonts.map((f) => f.replace(/^[A-Z]{6}\+/, ""));
   return (
@@ -1347,6 +1370,10 @@ function summarizePages(classes, blocks) {
   };
 }
 
+// The document of a PDF from the reader's pages: fonts decoded where
+// needed, pages laid out (columns, reading order, running heads, footnotes,
+// elements), blocks with headings and levels, page classes and page labels,
+// the document assessment. tagged / pageLabels: from the PDF.
 function buildPdfDocument(rawPages, { tagged = false, pageLabels = null } = {}) {
   const decodedFonts = decodeShiftedFonts(rawPages);
   const quality = rawPages.map((p) => pageTextQuality(p.runs));
@@ -1448,6 +1475,7 @@ function layoutDiagnostics(pages, elements, doc, unusable = new Set()) {
 // labels, never from running heads/feet ("DIN A1" is no page number).
 
 const ROMAN_STEPS = [[1000, "M"], [900, "CM"], [500, "D"], [400, "CD"], [100, "C"], [90, "XC"], [50, "L"], [40, "XL"], [10, "X"], [9, "IX"], [5, "V"], [4, "IV"], [1, "I"]];
+// A number as an upper-case Roman numeral.
 function toRoman(n) {
   let out = "";
   for (const [v, r] of ROMAN_STEPS) while (n >= v) {
@@ -1463,6 +1491,8 @@ function toRoman(n) {
 // prefix without separator ("A1"), as found in a PDF's own page labels.
 const PREFIXED = /^([A-Z]|[A-Z][a-z]{2,15})([-–])(\d{1,4})$/;
 const PREFIXED_BARE = /^([A-Z])()(\d{1,4})$/;
+// The kind of a printed page number: arabic, roman, ROMAN or a prefixed form
+// ("A-1"), or null.
 function pageNumberKind(s, { fromPdf = false } = {}) {
   if (typeof s !== "string") return null;
   if (/^\d{1,7}$/.test(s)) return "arabic";
@@ -1472,11 +1502,13 @@ function pageNumberKind(s, { fromPdf = false } = {}) {
   if (m) return `pre:${m[1]}${m[2]}`;
   return null;
 }
+// The numeric value of a printed page number of that kind.
 function pageNumberValue(s, kind) {
   if (kind === "arabic") return Number(s);
   if (kind === "roman" || kind === "ROMAN") return romanValue(s);
   return Number(s.slice(kind.length - 4));
 }
+// A value written as a page number of that kind.
 function pageNumberText(v, kind) {
   if (kind === "arabic") return String(v);
   if (kind === "roman") return toRoman(v).toLowerCase();
@@ -1505,6 +1537,7 @@ const SERIES_FILL = 2; // pages a section may fill beyond its own (blind folios:
 // page; null if no section was found.
 const RUNNING_HEAD_MAX_TOKENS = 12;
 
+// (see the comment above RUNNING_HEAD_MAX_TOKENS)
 function printedPageLabels(pages) {
   const byKey = new Map(); // "kind|offset" -> positions
   const own = new Map(); // position -> {kind: Set(values)}: every number of the page's strong heads/feet
@@ -1789,6 +1822,7 @@ function parsePageRange(pages) {
   return [m[1], m[2] || m[1]];
 }
 
+// A title for loose comparison: normalized, lower case, letters and digits only.
 const looseTitle = (s) => normalizeText(String(s || "")).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
 // Locates a chapter in a (book) document. { range: [firstPosition,
@@ -1838,14 +1872,18 @@ function restrictDocument(doc, loc) {
 const SKIP_TAGS = new Set(["script", "style", "noscript", "template", "svg", "nav", "button", "form", "iframe"]);
 const BLOCK_TAGS = new Set(["p", "li", "blockquote", "pre", "dd", "dt", "figcaption", "caption", "address"]);
 
+// The text of an HTML node (skipped tags give nothing, <br> a space).
 function textOf(node) {
   if (node.nodeName === "#text") return node.value;
   if (SKIP_TAGS.has(node.nodeName)) return "";
   if (node.nodeName === "br") return " ";
   return (node.childNodes || []).map(textOf).join("");
 }
+// An attribute of an HTML node.
 const attr = (node, name) => ((node.attrs || []).find((a) => a.name === name) || {}).value;
 
+// The document of an HTML snapshot: blocks (headings, paragraphs, list
+// items …) and elements (tables, figures) from the parsed tree.
 function buildHtmlDocument(tree) {
   const blocks = [];
   const elements = [];
@@ -1931,6 +1969,7 @@ function buildIndexDocument(content) {
   return finalize({ source: "zotero-index", readingOrder: "index", blocks, elements: [] });
 }
 
+// Gives blocks and elements their ids (b1 …, e1 …).
 function finalize(doc) {
   doc.blocks.forEach((b, i) => (b.id = `b${i + 1}`));
   doc.elements.forEach((e, i) => (e.id = `e${i + 1}`));
@@ -1975,6 +2014,9 @@ function sectionRange(blocks, idx) {
   return [start, end];
 }
 
+// Exact, case-insensitive search of a document (see item_fulltext's
+// description): hits with their context paragraphs or their section,
+// totalHits and hitPages over all hits.
 function search(doc, terms, { context = 1, scope = "paragraph", maxHits = 10 } = {}) {
   if (!Number.isInteger(context) || context < 1) throw new Error("'context' must be a whole number >= 1 (at least one paragraph before and after).");
   const wanted = terms.map((t) => matchForms(t)[0].trim()).filter(Boolean);
@@ -2024,9 +2066,11 @@ function search(doc, terms, { context = 1, scope = "paragraph", maxHits = 10 } =
   return result;
 }
 
+// A hit with `context` blocks before and after, as JSON blocks.
 function windowJson(blocks, i, context) {
   return blocks.slice(Math.max(0, i - context), i + context + 1).map(blockJson);
 }
+// The same, split into before / match / after.
 function windowJsonSplit(blocks, i, context) {
   return {
     before: blocks.slice(Math.max(0, i - context), i).map(blockJson),
@@ -2055,6 +2099,8 @@ function outline(doc) {
   };
 }
 
+// An element as the outline lists it: id, kind, status, text source,
+// position, caption, and a table's size (rows x columns).
 function elementSummary(e) {
   const out = { id: e.id, kind: e.kind, status: e.status };
   if (e.textSource) out.textSource = e.textSource;

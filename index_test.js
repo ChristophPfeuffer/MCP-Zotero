@@ -15,6 +15,30 @@ import assert from "node:assert/strict";
 
 const realFetch = globalThis.fetch;
 
+// The MCP asks for the trash (/items/trash?format=keys) before it filters a
+// listing. Every fake fetch of these tests answers that request with the
+// keys in fakeTrash (empty unless a test sets it), so the fakes need not
+// know about it.
+let fakeTrash = [];
+// Web mode also asks the trash for attachments and notes trashed on their
+// own (to correct meta.numChildren): answered with fakeTrashChildren.
+let fakeTrashChildren = [];
+// Local mode asks the local API for the groups (/users/0/groups) when it
+// lists the libraries; answered with none unless a test turns this off.
+let stubLocalGroups = true;
+let assignedFetch = realFetch;
+const trashAwareFetch = async (url, opts) =>
+  stubLocalGroups && String(url) === "http://127.0.0.1:23119/api/users/0/groups"
+    ? { ok: true, status: 200, statusText: "", headers: { get: () => null }, json: async () => [], text: async () => "[]" }
+    : String(url).includes("/items/trash?format=keys")
+    ? !/\/(users|groups)\/[^/]+\/items\/trash\?format=keys$/.test(String(url))
+      ? Promise.reject(new Error(`malformed trash request: ${url}`))
+      : { ok: true, status: 200, statusText: "", headers: { get: () => null }, text: async () => fakeTrash.join(String.fromCharCode(10)), json: async () => fakeTrash }
+    : String(url).includes("/items/trash?itemType=")
+    ? { ok: true, status: 200, statusText: "", headers: { get: () => null }, json: async () => fakeTrashChildren, text: async () => JSON.stringify(fakeTrashChildren) }
+    : assignedFetch(url, opts);
+Object.defineProperty(globalThis, "fetch", { configurable: true, get: () => trashAwareFetch, set: (f) => { assignedFetch = f; } });
+
 function fakeFetchQueue(responses) {
   let i = 0;
   return async (url) => {
@@ -46,20 +70,13 @@ test.afterEach(() => {
 });
 
 // ---------------------------------------------------------------------------
-// Module-load sanity check — deliberately placed first. Every test below
-// only fails "for real" if the module actually loaded; but a broken
-// `export { ... }` list (e.g. still naming a function that was renamed or
-// removed mid-edit — this happened for real: formatCreators was retired in
-// favor of creatorFields/formatCreatorLines/creatorsOfType, but the export
-// statement still named it) makes Node refuse to load the module AT ALL —
-// an ESM SyntaxError, before a single test body runs. When that happens,
-// every other test below fails identically and ambiguously ("Export 'X' is
-// not defined in module" x102), which is exactly how this regression first
-// showed up — and separately, the live MCP server refused to start under
-// Claude Desktop, because it loads index.js the same static way. This test
-// isolates that failure mode into one clear, first-to-run assertion that
-// names exactly what's missing, instead of relying on the reader to notice
-// a pattern across a hundred-plus near-identical failures.
+// Module-load sanity check — deliberately placed first. A broken
+// `export { ... }` list (one that names a function that was renamed or
+// removed) makes Node refuse to load the module at all — an ESM SyntaxError
+// before a single test body runs — and the MCP server then doesn't start
+// under Claude Desktop either, because it loads index.js the same static way.
+// Every other test would fail with the same ambiguous message; this test
+// names exactly what's missing, first.
 // ---------------------------------------------------------------------------
 
 test("module sanity: index.js loads without throwing, and exports the full expected public API as functions", async () => {
@@ -149,8 +166,7 @@ test("module sanity: index.js loads without throwing, and exports the full expec
   assert.equal(typeof mod.toolSchemas, "object", "expected 'toolSchemas' to be exported as an object");
   assert.ok(
     !("formatCreators" in mod),
-    "formatCreators was retired in favor of creatorFields/formatCreatorLines/creatorsOfType and should no " +
-    "longer be exported at all — a leftover export here means the old function wasn't fully removed"
+    "formatCreators must not be exported: creators are formatted by creatorFields / formatCreatorLines / creatorsOfType"
   );
 });
 
@@ -513,8 +529,8 @@ test("creatorFields: a mixed-role item (the ASVA55BZ shape) keeps authors and ed
 
 // ---------------------------------------------------------------------------
 // JSON item output: detail "summary" / "all" / dedicated "fields". Creators
-// always come grouped by role — the ASVA55BZ regression (editors shown as
-// authors) is checked on the JSON form here.
+// always come grouped by role (editors are never shown as authors — e.g.
+// item ASVA55BZ).
 // ---------------------------------------------------------------------------
 
 function jsonItem(data, extra = {}) {
@@ -744,13 +760,21 @@ test("getAccessibleLibraries dedupes concurrent first calls into a single discov
   assert.equal(callCount, 2, "concurrent first calls must share one discovery, not trigger two");
 });
 
-test("getAccessibleLibraries in local mode returns a single fixed library without any network call", async () => {
+test("getAccessibleLibraries in local mode: My Library (/users/0) and the groups from the local API's /users/0/groups, as in web mode", async () => {
   const { getAccessibleLibraries } = await freshImport({ ZOTERO_LOCAL: "true" });
-  globalThis.fetch = async () => {
-    throw new Error("should not be called in local mode");
+  stubLocalGroups = false;
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    const body = [{ id: 6606399, data: { name: "DarTwin" } }];
+    return { ok: true, status: 200, statusText: "", headers: { get: () => null }, json: async () => body, text: async () => JSON.stringify(body) };
   };
   const libs = await getAccessibleLibraries();
-  assert.deepEqual(libs, [{ type: "users", id: "0", name: "Local Zotero library" }]);
+  assert.deepEqual(libs, [{ type: "users", id: "0", name: "My Library" }, { type: "groups", id: "6606399", name: "DarTwin" }]);
+  assert.deepEqual(urls, ["http://127.0.0.1:23119/api/users/0/groups"]);
+  await getAccessibleLibraries();
+  assert.equal(urls.length, 1, "asked once");
+  stubLocalGroups = true;
 });
 
 // ---------------------------------------------------------------------------
@@ -2486,13 +2510,16 @@ test("tools end to end: JSON answers from search_items, item_metadata, list_item
     if (p === "/itemFields") return res([{ field: "title" }, { field: "volume" }, { field: "DOI" }, { field: "ISBN" }]);
     if (p === "/itemTypes") return res([{ itemType: "journalArticle", localized: "Journal Article" }]);
     if (p === "/itemTypeFields") return res([{ field: "title", localized: "Titel" }, { field: "volume", localized: "Band" }]);
-    if (p === "/itemTypeCreatorTypes") return res([{ creatorType: "author", localized: "Autor" }]);
+    if (p === "/itemTypeCreatorTypes") return res([{ creatorType: "author", localized: "Autor" }, { creatorType: "editor", localized: "Herausgeber" }, { creatorType: "contributor", localized: "Mitarbeiter" }]);
     if (p === "/users/1/items" || p === "/users/1/items/top") return res([]);
     if (p === "/groups/6606399/items" || p === "/groups/6606399/items/top") return res([item]);
     if (p === "/groups/6606399/items/K1") return res(item);
     if (p === "/users/1/items/K1") return { ok: false, status: 404, statusText: "Not Found", text: async () => "", json: async () => ({}) };
-    if (p.endsWith("/items/K1/children")) return res([{ key: "PDF1", data: { itemType: "attachment", title: "PDF", contentType: "application/pdf" } }]);
-    if (p.endsWith("/items/PDF1/children")) return res([annotation], 1);
+    // children only where the item is (the real API answers 404 in another library)
+    if (p === "/groups/6606399/items/K1/children") return res([{ key: "PDF1", data: { itemType: "attachment", title: "PDF", contentType: "application/pdf", parentItem: "K1" } }]);
+    if (p === "/groups/6606399/items/PDF1/children") return res([annotation], 1);
+    if (p === "/groups/6606399/items/PDF1") return res({ key: "PDF1", data: { key: "PDF1", itemType: "attachment", contentType: "application/pdf", parentItem: "K1" } });
+    if (p === "/users/1/items/K1/children") return { ok: false, status: 404, statusText: "Not Found", text: async () => "", json: async () => ({}) };
     if (p.startsWith("/users/1/items/PDF1")) return { ok: false, status: 404, statusText: "Not Found", text: async () => "", json: async () => ({}) };
     throw new Error(`unexpected ${url}`);
   };
@@ -2533,13 +2560,14 @@ test("tools end to end: JSON answers from search_items, item_metadata, list_item
     const ann = await call("get_annotations", { attachment_key: "PDF1" });
     assert.equal(ann.status.complete, true);
     assert.equal(ann.status.total, 1);
-    assert.deepEqual(ann.annotations[0], { key: "AN1", type: "highlight", page: "p.\u00a03", link: "zotero://open-pdf/library/items/PDF1?page=3&annotation=AN1", text: "t" });
+    assert.deepEqual(ann.annotations[0], { key: "AN1", type: "highlight", page: "p.\u00a03", link: "zotero://open-pdf/groups/6606399/items/PDF1?page=3&annotation=AN1", text: "t" }, "PDF1 lives in DarTwin: the link names the group");
 
     const libs = await call("list_libraries", {});
     assert.deepEqual(libs.libraries.map((l) => l.name), ["My Library", "DarTwin"]);
 
     const f1 = await call("list_item_fields", { item_type: "journalArticle" });
     assert.deepEqual(f1.fields, ["title", "volume"], "no display names unless a locale is asked for");
+    assert.deepEqual(f1.creatorTypes, ["author", "contributor", "editor"], "the primary type first, the others by name (as the Web API sorts them; the local API does not)");
     const f2 = await call("list_item_fields", { item_type: "journalArticle", locale: "de-DE" });
     assert.deepEqual(f2.fields[1], { field: "volume", localized: "Band" });
   } finally {
@@ -2635,21 +2663,352 @@ test("formatCoverageReport: counts and lists implausible indexed attachments wit
 // Text-layer assessment: input resolution (library type as the tools take it)
 // ---------------------------------------------------------------------------
 
-test("assessmentAttachments: library {type: 'group'} → /groups/<id>/… URLs; a parent key selects its PDF attachments, linked URLs are left out", async () => {
-  const { assessmentAttachments } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
-  const urls = [];
-  const att = (key, extra) => ({ key, data: { key, itemType: "attachment", contentType: "application/pdf", linkMode: "imported_file", parentItem: "PARENT01", ...extra } });
-  globalThis.fetch = async (url) => {
-    urls.push(new URL(url).pathname);
-    const p = new URL(url).pathname;
-    const body =
-      p === "/groups/6606399/items" ? [att("AAAAAAAA"), att("BBBBBBBB", { linkMode: "linked_url" }), att("CCCCCCCC", { parentItem: "OTHER001" }), att("DDDDDDDD", { contentType: "text/html" })]
-      : p === "/groups/6606399/items/PARENT01" ? { key: "PARENT01", data: { key: "PARENT01", itemType: "journalArticle" } }
-      : null;
-    return { ok: Boolean(body), status: body ? 200 : 404, statusText: "", headers: { get: () => null }, json: async () => body, text: async () => JSON.stringify(body) };
+// A fake Web API for the listing: items by key, children per parent, pages
+// of attachments/notes; records every request path (with query).
+function fakeLibrary({ items, children = {}, attachments = [], notes = [], totals = false }) {
+  const calls = [];
+  const fetchFn = async (url) => {
+    const u = new URL(url);
+    calls.push(u.pathname + u.search);
+    const p = u.pathname.replace("/groups/6606399", "");
+    const q = u.searchParams;
+    const start = Number(q.get("start") || 0);
+    const page = (list) => list.slice(start, start + Number(q.get("limit") || 25));
+    let body = null;
+    let total = null;
+    if (p === "/items" && q.get("itemType") === "attachment") total = attachments.length;
+    if (p === "/items" && q.get("itemType") === "note") total = notes.length;
+    if (p === "/items" && q.get("itemKey")) body = q.get("itemKey").split(",").map((k) => items[k]).filter(Boolean);
+    else if (p === "/items" && q.get("itemType") === "attachment") body = page(attachments);
+    else if (p === "/items" && q.get("itemType") === "note") body = page(notes);
+    else if (/^\/items\/[A-Z0-9]{8}\/children$/.test(p)) body = page(children[p.split("/")[2]] || []);
+    else if (p.startsWith("/collections/")) body = page(Object.values(items).filter((it) => it.inCollection));
+    const headers = { get: (n) => (totals && total !== null && String(n).toLowerCase() === "total-results" ? String(total) : null) };
+    return { ok: Boolean(body), status: body ? 200 : 404, statusText: "", headers, json: async () => body, text: async () => JSON.stringify(body) };
   };
-  const r = await assessmentAttachments({ library: { type: "group", id: "6606399" }, itemKeys: ["PARENT01"] });
-  assert.deepEqual(r.map((a) => a.key), ["AAAAAAAA"]);
-  assert.deepEqual(r[0].library, { type: "group", id: "6606399" }, "the library is handed on as the writer takes it");
-  assert.ok(urls.every((u) => u.startsWith("/groups/6606399/")), urls.join(" "));
+  return { calls, fetchFn };
+}
+const pdfItem = (key, extra = {}) => ({ key, data: { key, itemType: "attachment", contentType: "application/pdf", linkMode: "imported_file", parentItem: "PARENT01", md5: "m" + key, ...extra } });
+const parentItem = (key, extra = {}) => ({ key, data: { key, itemType: "journalArticle" }, ...extra });
+const mcpNote = (key, attachmentKey, md5) => ({ key, data: { key, itemType: "note", note: `<h1>Text layer check</h1><p>zotero-mcp:text-assessment attachment=${attachmentKey} md5=${md5} analysis=a1b2c3d4</p>` } });
+
+test("assessmentAttachments: item keys in one itemKey request (not the whole library); a parent stands for its PDFs; linked URLs and other files are left out; URLs use /groups/<id>/", async () => {
+  const { assessmentAttachments } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const lib = fakeLibrary({
+    items: { PARENT01: parentItem("PARENT01"), DIRECT01: pdfItem("DIRECT01", { parentItem: "PARENT02" }) },
+    children: {
+      PARENT01: [pdfItem("AAAAAAAA"), pdfItem("BBBBBBBB", { linkMode: "linked_url" }), pdfItem("DDDDDDDD", { contentType: "text/html" })],
+      PARENT02: [pdfItem("DIRECT01", { parentItem: "PARENT02" }), pdfItem("SIBLING1", { parentItem: "PARENT02" })],
+    },
+  });
+  globalThis.fetch = lib.fetchFn;
+  const r = await assessmentAttachments({ library: { type: "group", id: "6606399" }, itemKeys: ["PARENT01", "DIRECT01"] });
+  assert.deepEqual(r.attachments.map((a) => a.key).sort(), ["AAAAAAAA", "DIRECT01"], "a named attachment is taken alone, not its siblings");
+  assert.deepEqual(r.attachments[0].library, { type: "group", id: "6606399" }, "the library is handed on as the writer takes it");
+  assert.equal(lib.calls.filter((c) => c.includes("itemKey=")).length, 1);
+  assert.ok(!lib.calls.some((c) => c.includes("itemType=attachment") || c.includes("itemType=note")), "no listing of the whole library: " + lib.calls.join(" "));
+  assert.ok(lib.calls.every((c) => c.startsWith("/groups/6606399/")), lib.calls.join(" "));
+});
+
+test("assessmentAttachments: the MCP's notes come from the parents' children — one request per parent; more than 50 keys are split; a key the library doesn't have fails", async () => {
+  const { assessmentAttachments } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const keys = Array.from({ length: 60 }, (_, i) => `K${String(i).padStart(7, "0")}`);
+  const items = Object.fromEntries(keys.map((k, i) => [k, pdfItem(k, { parentItem: `P${String(i % 30).padStart(7, "0")}` })]));
+  const children = { P0000000: [pdfItem("K0000000", { parentItem: "P0000000" }), mcpNote("NOTE0001", "K0000000", "a".repeat(32)), { key: "NOTE0002", data: { itemType: "note", note: "<p>someone's own note</p>" } }] };
+  const lib = fakeLibrary({ items, children });
+  globalThis.fetch = lib.fetchFn;
+  const r = await assessmentAttachments({ library: { type: "group", id: "6606399" }, itemKeys: keys });
+  assert.equal(r.attachments.length, 60);
+  assert.equal(lib.calls.filter((c) => c.includes("itemKey=")).length, 2, "60 keys → 2 requests of at most 50");
+  assert.equal(lib.calls.filter((c) => c.includes("/children")).length, 30, "one per parent");
+  assert.equal(r.markers.get("K0000000").md5, "a".repeat(32));
+  assert.equal(r.markers.size, 1, "only the MCP's notes");
+  await assert.rejects(assessmentAttachments({ library: { type: "group", id: "6606399" }, itemKeys: ["K0000001", "NOTTHERE"] }), /Not in library 6606399: NOTTHERE/);
+});
+
+test("assessmentAttachments: requests go through the job's Zotero slots — at most 4 at once; all: true lists the library's attachments and notes page by page", async () => {
+  const { assessmentAttachments } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const { createLimiter } = await import("./jobs.js");
+  const keys = Array.from({ length: 20 }, (_, i) => `K${String(i).padStart(7, "0")}`);
+  const items = Object.fromEntries(keys.map((k, i) => [k, pdfItem(k, { parentItem: `P${String(i).padStart(7, "0")}` })]));
+  const lib = fakeLibrary({ items, attachments: [pdfItem("ALL00001"), pdfItem("ALL00002", { linkMode: "linked_url" })], notes: [mcpNote("NOTE0001", "ALL00001", "d".repeat(32))] });
+  let active = 0;
+  let peak = 0;
+  globalThis.fetch = async (url) => {
+    peak = Math.max(peak, ++active);
+    await new Promise((res) => setTimeout(res, 3));
+    active--;
+    return lib.fetchFn(url);
+  };
+  const lim = createLimiter(4);
+  await assessmentAttachments({ library: { type: "group", id: "6606399" }, itemKeys: keys }, (fn) => lim.run(fn));
+  assert.equal(peak, 4, "20 parents' children in parallel, 4 at a time");
+  const all = await assessmentAttachments({ library: { type: "group", id: "6606399" }, all: true });
+  assert.deepEqual(all.attachments.map((a) => a.key), ["ALL00001"]);
+  assert.equal(all.markers.get("ALL00001").md5, "d".repeat(32));
+});
+
+test("assessmentAttachments: above 50 parents the MCP's notes come from the library's note listing, /children only where PDFs are needed", async () => {
+  const { assessmentAttachments } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const keys = Array.from({ length: 51 }, (_, i) => `K${String(i).padStart(7, "0")}`);
+  const items = Object.fromEntries(keys.map((k, i) => [k, pdfItem(k, { parentItem: `P${String(i).padStart(7, "0")}` })]));
+  items.WANTED01 = parentItem("WANTED01");
+  const notes = [mcpNote("NOTE0001", "K0000003", "c".repeat(32)), ...Array.from({ length: 150 }, (_, i) => ({ key: `N${String(i).padStart(7, "0")}`, data: { itemType: "note", note: "<p>own</p>" } }))];
+  const lib = fakeLibrary({ items, children: { WANTED01: [pdfItem("WPDF0001", { parentItem: "WANTED01" })] }, notes, totals: true });
+  globalThis.fetch = lib.fetchFn;
+  const r = await assessmentAttachments({ library: { type: "group", id: "6606399" }, itemKeys: [...keys, "WANTED01"] });
+  assert.equal(r.attachments.length, 52);
+  assert.ok(r.attachments.some((a) => a.key === "WPDF0001"), "a parent named in the input still gets its PDFs");
+  assert.deepEqual(lib.calls.filter((c) => c.includes("/children")).map((c) => c.split("?")[0]), ["/groups/6606399/items/WANTED01/children"]);
+  assert.equal(lib.calls.filter((c) => c.includes("itemType=note")).length, 2, "151 notes: 2 pages");
+  assert.equal(r.markers.get("K0000003").md5, "c".repeat(32));
+  assert.equal(r.markers.get("K0000003").noteKey, "NOTE0001");
+});
+
+test("assessmentAttachments: pages of a listing come in parallel once the first page tells the total; without the total, page by page", async () => {
+  const { assessmentAttachments } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const { createLimiter } = await import("./jobs.js");
+  const attachments = Array.from({ length: 950 }, (_, i) => pdfItem(`A${String(i).padStart(7, "0")}`));
+  for (const totals of [true, false]) {
+    const lib = fakeLibrary({ items: {}, attachments, notes: [], totals });
+    let active = 0;
+    let peak = 0;
+    globalThis.fetch = async (url) => {
+      peak = Math.max(peak, ++active);
+      await new Promise((res) => setTimeout(res, 3));
+      active--;
+      return lib.fetchFn(url);
+    };
+    const lim = createLimiter(4);
+    const r = await assessmentAttachments({ library: { type: "group", id: "6606399" }, all: true }, (fn) => lim.run(fn));
+    assert.equal(r.attachments.length, 950, `totals ${totals}`);
+    assert.equal(lib.calls.filter((c) => c.includes("itemType=attachment")).length, 10);
+    if (totals) assert.equal(peak, 4, "the 9 further pages 4 at a time");
+  }
+});
+
+// --- The trash: one rule for both APIs ------------------------------------------
+
+test("trashOf: all trash keys in one request; asked again with If-Modified-Since-Version, a 304 keeps the cached keys", async () => {
+  const { trashOf } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const sent = [];
+  let version = "10";
+  globalThis.fetch = async () => assert.fail("only the trash is asked");
+  // the trash request goes past the tests' trash stub: answer it here
+  const prevTrash = fakeTrash;
+  try {
+    Object.defineProperty(globalThis, "fetch", {
+      configurable: true,
+      get: () => async (url, opts) => {
+        // the trashed attachments/notes (for the child counts): none here
+        if (String(url).includes("/items/trash?itemType=")) return { ok: true, status: 200, statusText: "", headers: { get: () => null }, json: async () => [], text: async () => "[]" };
+        sent.push({ url: String(url), since: opts && opts.headers && opts.headers["If-Modified-Since-Version"] });
+        if (opts && opts.headers && opts.headers["If-Modified-Since-Version"] === version) return { ok: false, status: 304, statusText: "", headers: { get: () => null }, text: async () => "" };
+        return { ok: true, status: 200, statusText: "", headers: { get: (h) => (h === "Last-Modified-Version" ? version : null) }, text: async () => "AAAAAAAA\nBBBBBBBB\n" };
+      },
+      set: (f) => { assignedFetch = f; },
+    });
+    const t1 = await trashOf("group", "6606399");
+    assert.deepEqual([...t1.keys], ["AAAAAAAA", "BBBBBBBB"]);
+    assert.match(sent[0].url, /\/groups\/6606399\/items\/trash\?format=keys$/);
+    const t2 = await trashOf("groups", "6606399");
+    assert.equal(sent[1].since, "10");
+    assert.equal(t2, t1, "304: the cached state");
+    version = "11";
+    await trashOf("group", "6606399");
+    assert.equal(sent.length, 3, "a changed library: read again");
+  } finally {
+    Object.defineProperty(globalThis, "fetch", { configurable: true, get: () => trashAwareFetch, set: (f) => { assignedFetch = f; } });
+    fakeTrash = prevTrash;
+  }
+});
+
+test("withoutTrash: an item in the trash, a child of one, and an annotation whose attachment's parent is there are left out — the attachment's parent asked once by itemKey", async () => {
+  const { withoutTrash } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  fakeTrash = ["TRASHED1", "PARENTT1"];
+  const asked = [];
+  try {
+    globalThis.fetch = async (url) => {
+      asked.push(new URL(url).search);
+      const body = [{ key: "ATTOFT01", data: { itemType: "attachment", parentItem: "PARENTT1" } }];
+      return { ok: true, status: 200, statusText: "", headers: { get: () => null }, json: async () => body, text: async () => JSON.stringify(body) };
+    };
+    const items = [
+      { key: "KEEP0001", data: { itemType: "journalArticle" } },
+      { key: "TRASHED1", data: { itemType: "journalArticle" } },
+      { key: "CHILD001", data: { itemType: "note", parentItem: "PARENTT1" } },
+      { key: "ANNOT001", data: { itemType: "annotation", parentItem: "ATTOFT01" } },
+      { key: "ANNOT002", data: { itemType: "annotation", parentItem: "ATTKEEP1" } },
+      { key: "ATTKEEP1", data: { itemType: "attachment", parentItem: "KEEP0001" } },
+    ];
+    const r = await withoutTrash("groups", "6606399", items);
+    assert.deepEqual(r.kept.map((it) => it.key), ["KEEP0001", "ANNOT002", "ATTKEEP1"]);
+    assert.equal(asked.length, 1, "ATTKEEP1's parent is known from the list itself; only ATTOFT01 is asked");
+    assert.match(decodeURIComponent(asked[0]), /itemKey=ATTOFT01&itemType=-annotation/);
+  } finally {
+    fakeTrash = [];
+  }
+});
+
+test("tools and the trash: search and get_children leave out what counts as in the trash; get_children / get_annotations of a trashed item give none, with a note; item_metadata says so", async () => {
+  const mod = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  fakeTrash = ["GONE0001"];
+  const G = "/groups/6606399";
+  const paper = (key) => ({ key, library: { type: "group", id: 6606399 }, data: { key, itemType: "journalArticle", title: key }, meta: {} });
+  const pdf = (key, parentItem) => ({ key, data: { key, itemType: "attachment", contentType: "application/pdf", parentItem, title: key } });
+  globalThis.fetch = async (url) => {
+    const p = new URL(url).pathname;
+    const res = (body, total) => ({ ok: true, status: 200, statusText: "", headers: { get: (h) => (h.toLowerCase() === "total-results" && total !== undefined ? String(total) : null) }, text: async () => JSON.stringify(body), json: async () => body });
+    if (p === `${G}/items`) return res([paper("KEEP0001"), pdf("PDFGONE1", "GONE0001"), pdf("PDFKEEP1", "KEEP0001")]);
+    if (p === `${G}/items/GONE0001`) return res({ ...paper("GONE0001"), data: { ...paper("GONE0001").data, deleted: 1 } });
+    if (p === `${G}/items/GONE0001/children`) return res([pdf("PDFGONE1", "GONE0001")]);
+    if (p === `${G}/items/PDFGONE1`) return res(pdf("PDFGONE1", "GONE0001"));
+    if (p === `${G}/items/PDFGONE1/children`) return res([{ key: "ANN00001", data: { itemType: "annotation", parentItem: "PDFGONE1", annotationType: "highlight", annotationText: "x" } }], 1);
+    throw new Error(`unexpected ${url}`);
+  };
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await mod.server.connect(a);
+  const client = new Client({ name: "t", version: "1" });
+  await client.connect(b);
+  const call = async (name, args) => {
+    const r = await client.callTool({ name, arguments: args });
+    assert.ok(!r.isError, `${name} failed: ${r.content[0].text}`);
+    return JSON.parse(r.content[0].text);
+  };
+  try {
+    const search = await call("search_items", { query: "x", library_id: "6606399", library_type: "group" });
+    assert.deepEqual(search.items.map((i) => i.key), ["KEEP0001", "PDFKEEP1"], "the PDF of the trashed paper is left out");
+    const children = await call("get_children", { item_key: "GONE0001", library_id: "6606399", library_type: "group" });
+    assert.equal(children.count, 0);
+    assert.ok(children.notes.some((n) => /GONE0001' counts as in the Zotero trash/.test(n)), JSON.stringify(children.notes));
+    const ann = await call("get_annotations", { attachment_key: "PDFGONE1", library_id: "6606399", library_type: "group" });
+    assert.equal(ann.annotations.length, 0);
+    assert.equal(ann.status.total, undefined);
+    assert.ok(ann.notes.some((n) => /PDFGONE1. counts as in the Zotero trash/.test(n)), JSON.stringify(ann.notes));
+    const meta = await call("item_metadata", { item_key: "PDFGONE1", library_id: "6606399", library_type: "group" });
+    assert.equal(meta.item.key, "PDFGONE1", "a lookup by key still answers");
+    assert.ok(meta.notes.some((n) => /PDFGONE1. counts as in the Zotero trash/.test(n)));
+  } finally {
+    await client.close();
+    fakeTrash = [];
+  }
+});
+
+test("assessmentAttachments: an item key of something in the trash (or whose parent is) is left out, not reported missing; the MCP's notes of trashed items don't count; itemKey asks without annotations", async () => {
+  const { assessmentAttachments } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  fakeTrash = ["GONEPAR1", "LOCALHID"];
+  try {
+    const lib = fakeLibrary({
+      items: { KEEP0001: pdfItem("KEEP0001", { parentItem: "PARENT01" }), GONECHLD: pdfItem("GONECHLD", { parentItem: "GONEPAR1" }) },
+      children: { PARENT01: [pdfItem("KEEP0001", { parentItem: "PARENT01" }), mcpNote("NOTE0001", "KEEP0001", "e".repeat(32))] },
+    });
+    globalThis.fetch = lib.fetchFn;
+    // LOCALHID: like the local API, the key isn't returned at all — it is in the trash list, so no error
+    const r = await assessmentAttachments({ library: { type: "group", id: "6606399" }, itemKeys: ["KEEP0001", "GONECHLD", "LOCALHID"] });
+    assert.deepEqual(r.attachments.map((a) => a.key), ["KEEP0001"]);
+    assert.equal(r.markers.get("KEEP0001").md5, "e".repeat(32));
+    assert.ok(lib.calls.find((c) => c.includes("itemKey=")).includes("itemType=-annotation"));
+    assert.ok(!lib.calls.some((c) => c.includes("/items/GONEPAR1/children")), "no children of a trashed parent are asked for");
+  } finally {
+    fakeTrash = [];
+  }
+});
+
+test("resolveFullText: the local API's form feeds between pages become a space, as the Web API gives them", async () => {
+  const { resolveFullText } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = async () => {
+    const body = { content: "end of page one\fstart of page two", indexedPages: 2, totalPages: 2 };
+    return { ok: true, status: 200, statusText: "", headers: { get: () => null }, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+  const r = await resolveFullText("AAAAAAAA", "group", "6606399");
+  assert.equal(r.content, "end of page one start of page two");
+});
+
+test("singleFetch: attachments, notes and annotations carry no meta.numChildren in either mode (the local API gives 0, the Web API none)", async () => {
+  const { singleFetch } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = async () => {
+    const body = [{ key: "A", data: { itemType: "attachment" }, meta: { numChildren: 0 } }, { key: "P", data: { itemType: "book" }, meta: { numChildren: 2 } }];
+    return { ok: true, status: 200, statusText: "", headers: { get: () => null }, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+  const r = await singleFetch("groups", "6606399", "/items?format=json");
+  assert.deepEqual(r.map((it) => it.meta), [{}, { numChildren: 2 }]);
+});
+
+test("child counts: the Web API's meta.numChildren still counts children trashed on their own — subtracted (from one trash request for attachments and notes), as the local API counts", async () => {
+  const { withoutTrash, trashNote } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  fakeTrash = ["TRASHATT"];
+  fakeTrashChildren = [{ key: "TRASHATT", data: { itemType: "attachment", parentItem: "BOOK0001", deleted: 1 } }];
+  try {
+    const book = () => ({ key: "BOOK0001", data: { itemType: "book" }, meta: { numChildren: 2 } });
+    const other = { key: "OTHER001", data: { itemType: "book" }, meta: { numChildren: 3 } };
+    const r = await withoutTrash("groups", "6606399", [book(), other]);
+    assert.deepEqual(r.kept.map((it) => it.meta.numChildren), [1, 3]);
+    const single = book();
+    assert.equal(await trashNote("groups", "6606399", single), null);
+    assert.equal(single.meta.numChildren, 1, "a lookup by key shows the corrected count too");
+  } finally {
+    fakeTrash = [];
+    fakeTrashChildren = [];
+  }
+});
+
+test("child counts in local mode: not corrected — the local API doesn't count trashed children, and it isn't asked for them", async () => {
+  const { withoutTrash } = await freshImport({ ZOTERO_LOCAL: "true" });
+  fakeTrash = ["TRASHATT"];
+  fakeTrashChildren = [{ key: "TRASHATT", data: { itemType: "attachment", parentItem: "BOOK0001", deleted: 1 } }];
+  try {
+    const r = await withoutTrash("groups", "6606399", [{ key: "BOOK0001", data: { itemType: "book" }, meta: { numChildren: 1 } }]);
+    assert.equal(r.kept[0].meta.numChildren, 1);
+  } finally {
+    fakeTrash = [];
+    fakeTrashChildren = [];
+  }
+});
+
+// --- Zotero rate limiting on reads (Backoff, Retry-After, 429/503) ----------------
+
+function rateResponse(status, headers = {}, body = "[]") {
+  const h = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+  return { ok: status >= 200 && status < 300, status, statusText: "", headers: { get: (n) => h.get(String(n).toLowerCase()) ?? null }, text: async () => body, json: async () => JSON.parse(body) };
+}
+
+test("zoteroFetch: a 429 with Retry-After waits that long and tries again; without it, exponential backoff; after 4 attempts the 429 reaches the caller", async () => {
+  const { zoteroFetch, setRateLimitPause } = await freshImport({ ZOTERO_API_KEY: "k" });
+  const waits = [];
+  setRateLimitPause(async (ms) => waits.push(ms));
+  let calls = 0;
+  globalThis.fetch = async () => (++calls === 1 ? rateResponse(429, { "Retry-After": 7 }) : rateResponse(200));
+  assert.equal((await zoteroFetch("https://api.zotero.org/groups/1/items")).status, 200);
+  assert.deepEqual(waits, [7000]);
+  assert.equal(calls, 2);
+  waits.length = 0;
+  calls = 0;
+  globalThis.fetch = async () => (calls++, rateResponse(503));
+  assert.equal((await zoteroFetch("https://api.zotero.org/groups/1/items")).status, 503, "after the last attempt the caller reports it");
+  assert.equal(calls, 4);
+  assert.deepEqual(waits, [1000, 2000, 4000]);
+});
+
+test("zoteroFetch: a Backoff header on any response holds back the next requests — of every tool, the job's too", async () => {
+  const { zoteroFetch, singleFetch, setRateLimitPause } = await freshImport({ ZOTERO_API_KEY: "k" });
+  const waits = [];
+  setRateLimitPause(async (ms) => waits.push(ms));
+  globalThis.fetch = async () => rateResponse(200, { Backoff: 30 });
+  await zoteroFetch("https://api.zotero.org/groups/1/items");
+  assert.deepEqual(waits, [], "the response itself is used; only the next request waits");
+  globalThis.fetch = async () => rateResponse(200);
+  await singleFetch("groups", "1", "/items?format=json");
+  assert.equal(waits.length, 1);
+  assert.ok(waits[0] > 29000 && waits[0] <= 30000, String(waits[0]));
+});
+
+test("zoteroFetch: responses without rate-limit headers (and fakes without headers) pass straight through", async () => {
+  const { zoteroFetch, setRateLimitPause } = await freshImport({ ZOTERO_API_KEY: "k" });
+  const waits = [];
+  setRateLimitPause(async (ms) => waits.push(ms));
+  globalThis.fetch = async () => ({ ok: false, status: 404, statusText: "", text: async () => "" });
+  assert.equal((await zoteroFetch("https://api.zotero.org/groups/1/items/X")).status, 404);
+  assert.deepEqual(waits, []);
 });

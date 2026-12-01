@@ -30,9 +30,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import lib from "./installer/install-lib.cjs";
-import { availableParallelism, homedir } from "node:os";
+import { availableParallelism, homedir, totalmem } from "node:os";
 import { spawnSync } from "node:child_process";
 import { codeHash, CODE_FILES } from "./zotero-write.js";
+import { physicalCores } from "./jobs.js";
 
 const { out } = lib;
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -81,22 +82,68 @@ export function existingSettings(existingEntry) {
   };
 }
 
-// Worker threads for the assessment jobs: 2 — measured on the Lenovo T450
-// (2 cores, 4 threads; 2026-11-29): 1 worker 30.8 s, 2 26.2 s, 4 24.9 s for 20
-// PDFs, each worker about +150–200 MB. Never more than the machine's
-// parallelism; at most 4 (Zotero asks for at most 4 concurrent requests).
-export function defaultConcurrency(parallelism = availableParallelism()) {
-  return Math.max(1, Math.min(2, parallelism, 4));
+// The automatic worker count for ZOTERO_CONCURRENCY: {value, why} — why is
+// the reason shown to the user.
+// Decision: half the machine's physical cores (at least 1, no fixed upper
+//   value), and the workers together at most a quarter of the memory at
+//   WORKER_MB each. Physical cores as for the job's limit (jobs.js
+//   physicalCores); unknown → the logical ones.
+// Why: the job runs in the background while the machine is in use, and the
+//   gain flattens out towards all cores: Alienware (8 physical cores, 100
+//   DarTwin PDFs, 2026-11-30): 4 workers 13.6 s / ~1.4 GB, 8 workers 11.1 s /
+//   ~2.5 GB. A worker needs about 150–300 MB.
+// Alternatives: (a) a fixed 2 — too few on big machines (Alienware: 4 workers
+//   are 1.4 times as fast as 2 on 20 PDFs); (b) all physical cores — little
+//   gain for twice the memory, and the machine is fully busy; (c) a fixed
+//   upper value (e.g. 4) — arbitrary on bigger machines; (d) logical cores −
+//   1 — counts hyper-threads, see jobs.js.
+const WORKER_MB = 300;
+export function automaticConcurrency(physical = physicalCores(), totalBytes = totalmem(), logical = availableParallelism()) {
+  const cores = physical || logical;
+  const byCores = Math.max(1, Math.floor(cores / 2));
+  const memoryMB = Math.round(totalBytes / 2 ** 20);
+  const byMemory = Math.max(1, Math.floor(memoryMB / 4 / WORKER_MB));
+  const value = Math.min(byCores, byMemory);
+  const coreText = physical ? `${physical} physical cores` : `${logical} logical cores (the physical ones could not be found out)`;
+  const why = value < byCores ? `limited by memory: ${(memoryMB / 1024).toFixed(0)} GB, a quarter of it at ${WORKER_MB} MB per worker` : `half of ${coreText}`;
+  return { value, why };
+}
+// Just the automatic value.
+export const defaultConcurrency = (...args) => automaticConcurrency(...args).value;
+
+// ZOTERO_CONCURRENCY for the entry. Returns the value to write.
+// Decision: the entry has no value → the automatic one, without asking; the
+//   same value → nothing asked; another value → both are shown with the
+//   reason, and the user chooses (Enter = automatic, "n" keeps the entry's).
+// Why: the installer can't tell a value set by hand from one an earlier
+//   installer wrote; asking on a difference keeps a deliberate choice and
+//   still lets a machine pick up the automatic value.
+// Alternatives: (a) always keep an existing value — an old default would
+//   stay forever; (b) always overwrite — a deliberate value would be lost.
+export async function chooseConcurrency(prompter, existingEntry, automatic = automaticConcurrency(), { log = out } = {}) {
+  const current = existingEntry && existingEntry.env ? existingEntry.env.ZOTERO_CONCURRENCY : undefined;
+  if (current === undefined || current === "") {
+    log.debug(`ZOTERO_CONCURRENCY: ${automatic.value} (${automatic.why}).`);
+    return automatic.value;
+  }
+  if (String(current) === String(automatic.value)) {
+    log.debug(`ZOTERO_CONCURRENCY: ${current} — the same as the automatic value (${automatic.why}).`);
+    return automatic.value;
+  }
+  log.warn(`ZOTERO_CONCURRENCY in the entry: ${current}. Automatic for this machine: ${automatic.value} (${automatic.why}).`);
+  const useAutomatic = await prompter.confirm(`Use the automatic value ${automatic.value}? No = keep ${current}`);
+  return useAutomatic ? automatic.value : current;
 }
 
 // The entry: other fields and env keys the user added are kept; command,
-// args and the two Zotero settings are set. ZOTERO_CONCURRENCY and
-// ZOTERO_DATA_DIR are added when missing — a value the user set is kept.
+// args and the two Zotero settings are set. ZOTERO_CONCURRENCY is the value
+// chooseConcurrency settled on; ZOTERO_DATA_DIR is added when missing — a
+// value the user set is kept.
 export function buildEntry({ existingEntry, command, targetDir, useLocal, apiKey, concurrency, dataDir }) {
   const env = { ...((existingEntry && existingEntry.env) || {}), ZOTERO_LOCAL: useLocal ? "true" : "false" };
   if (!useLocal && apiKey) env.ZOTERO_API_KEY = apiKey;
   else delete env.ZOTERO_API_KEY;
-  if (concurrency !== undefined && env.ZOTERO_CONCURRENCY === undefined) env.ZOTERO_CONCURRENCY = String(concurrency);
+  if (concurrency !== undefined) env.ZOTERO_CONCURRENCY = String(concurrency);
   if (dataDir && env.ZOTERO_DATA_DIR === undefined) env.ZOTERO_DATA_DIR = dataDir;
   return { ...(existingEntry || {}), command, args: [join(targetDir, "index.js")], env };
 }
@@ -112,6 +159,7 @@ export function lockOutOfSync(pkg, lock) {
   return Object.keys(want).filter((k) => have[k] !== want[k]);
 }
 
+// Do the dependencies in the install folder need (re)installing?
 export function needsTargetInstall(changedFiles, targetDir, exists = existsSync) {
   return (
     changedFiles.includes("package.json") ||
@@ -171,6 +219,8 @@ function runChecks() {
   if (!lib.runTests(["test"], HERE)) out.fail("Fix the failing tests first, then re-run. Nothing was installed.");
 }
 
+// Install folder and node-wrapper folder: the remembered ones (asked only with
+// --change-locations or on the first run). Returns {targetDir, wrapperDir}.
 async function chooseLocations(prompter, config, existingEntry, changeLocations) {
   const remembered = rememberedLocations(existingEntry);
   if (remembered && !changeLocations) {
@@ -222,6 +272,9 @@ export async function chooseSettings(prompter, existingEntry, changeSettings, { 
   return { useLocal, apiKey };
 }
 
+// Copies the program files (only changed ones), installs the dependencies when
+// needed, writes install.json and the node wrapper. Returns the command for
+// Claude Desktop's entry.
 async function installFiles(prompter, targetDir, wrapperDir) {
   out.section("2/3 — Installing");
   const changed = lib.filesDiffer(HERE, targetDir, APP_FILES);
@@ -249,6 +302,8 @@ async function installFiles(prompter, targetDir, wrapperDir) {
   return node.command;
 }
 
+// The installer: config file, locations, settings, files, then the Claude
+// Desktop entry (shown and asked before it is written).
 export async function main() {
   const changeLocations = process.argv.includes("--change-locations");
   const changeSettings = process.argv.includes("--change-settings");
@@ -266,7 +321,8 @@ export async function main() {
     const command = await installFiles(prompter, targetDir, wrapperDir);
 
     out.section("3/3 — Claude Desktop");
-    const entry = buildEntry({ existingEntry, command, targetDir, useLocal, apiKey, concurrency: defaultConcurrency(), dataDir: defaultDataDir() || undefined });
+    const concurrency = await chooseConcurrency(prompter, existingEntry);
+    const entry = buildEntry({ existingEntry, command, targetDir, useLocal, apiKey, concurrency, dataDir: defaultDataDir() || undefined });
     const status = await lib.applyClaudeEntry({ configPath, name: SERVER_NAME, entry, prompter });
     if (status === "new" || status === "changed") {
       out.warn(`Restart Claude Desktop (${process.platform === "darwin" ? "Cmd+Q" : "fully quit, not just close the window"}) to load "${SERVER_NAME}".`);

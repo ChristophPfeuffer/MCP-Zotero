@@ -33,8 +33,14 @@ const TEXT_PREFIX = "text:";
 // classes (and 'garbled', the whole-text finding) can be combined.
 const TEXT_CLASSES = ["plausible", "ocr", "repaired", "image-only", "garbled"];
 const TEXT_ALONE = ["no-file", "error"];
-// 'text:assessing' was written by the first prototype (before 2026-11-29
-// evening) and is no longer: still the MCP's own, so it is removed when found.
+// Values the MCP doesn't write but still treats as its own, so a tag with
+// them is replaced: 'text:assessing', written by early builds.
+// Decision: no "in progress" tag — an attachment keeps its last complete
+//   assessment until the new one is written (see jobs.js).
+// Why: an aborted run must not leave attachments looking "in progress" or
+//   unassessed; where a run stopped is in the job file.
+// Alternatives: an 'assessing' tag set at the start — after an abort it stays
+//   and hides the last real result.
 const RETIRED = ["assessing"];
 
 // Checks a set of 'text:' values and returns their tags ("text:ocr" …), in a
@@ -59,19 +65,23 @@ const OWN_TAGS = new Set([...TEXT_CLASSES, ...TEXT_ALONE, ...RETIRED].map((v) =>
 // the MCP's too, replaced with the 'text:' tags.
 const BUILD_PREFIX = "MCP-build:";
 const BUILD_TAG = /^MCP-build:[0-9a-f]{7,40}$/;
+// One of the MCP's own tags ('text:' values above, MCP-build:<commit>)?
 const isOwnTag = (tag) => OWN_TAGS.has(tag) || BUILD_TAG.test(tag);
+// The MCP-build tag for a git commit (checked to be a commit hash).
 const buildTag = (commit) => {
   if (!/^[0-9a-f]{7,40}$/.test(String(commit))) throw new Error(`Invalid build '${commit}' — a git commit hash is expected.`);
   return BUILD_PREFIX + commit;
 };
+// The item's tags without the MCP's own, plus the new ones (as plain tags).
 function mergeTextTags(existing, tags) {
   const kept = (existing || []).filter((t) => !isOwnTag(String(t.tag)));
   return [...kept, ...tags.map((tag) => ({ tag }))];
 }
 
 // Same set of tags? Order doesn't count: Zotero returns tags sorted, not in
-// the order they were written (seen on 2026-11-29: an unchanged result was
-// written again because of the order alone).
+// the order they were written — comparing in order would write an unchanged
+// result again.
+// A tag's identity for the comparison: its name and type.
 const tagKey = (t) => `${t.tag}\u0000${t.type || 0}`;
 const sameTags = (a, b) => JSON.stringify((a || []).map(tagKey).sort()) === JSON.stringify((b || []).map(tagKey).sort());
 
@@ -89,8 +99,8 @@ const sameTags = (a, b) => JSON.stringify((a || []).map(tagKey).sort()) === JSON
 // - the text the MCP would write now has exactly the line hashes of the
 //   marker → it is the original: compared line by line with the note
 //   (added / changed / deleted, with line numbers and text) and reported.
-//   The MCP's content wins (Uwe, 2026-11-29: a person may comment, not
-//   delete): deleted lines of the MCP are put back where they were, a changed
+//   The MCP's content wins — a person may comment, not delete: deleted
+//   lines of the MCP are put back where they were, a changed
 //   line gets its original back with the person's version kept right below
 //   it, lines a person added stay as they are (with their formatting). The
 //   title gets " [modified]" (once); the note stays the MCP's (marker kept),
@@ -108,10 +118,14 @@ const MARKER = "zotero-mcp:text-assessment";
 const EDITED_MARKER = `${MARKER}-edited`;
 const MODIFIED = " [modified]";
 
+// Line helpers: whitespace squashed; a line without " [modified]"; the
+// short hash of a line as the marker carries it (8 hex digits of SHA-1 over
+// the squashed, unmarked, NFC-normalized text).
 const squash = (s) => String(s).replace(/\s+/g, " ").trim();
 const unmarked = (text) => (text.endsWith(MODIFIED.trim()) ? squash(text.slice(0, -MODIFIED.trim().length)) : text);
 const lineHash = (text) => createHash("sha1").update(unmarked(squash(text)).normalize("NFC")).digest("hex").slice(0, 8);
 
+// The marker line of the MCP's note (see "notes" above).
 function markerLine({ attachmentKey, md5, analysis, commit, checked }, hashes = []) {
   const build = commit ? ` commit=${commit}` : "";
   const date = checked ? ` checked=${checked}` : "";
@@ -119,12 +133,13 @@ function markerLine({ attachmentKey, md5, analysis, commit, checked }, hashes = 
   return `${MARKER} attachment=${attachmentKey} md5=${md5 || "-"} analysis=${analysis}${build}${date}${lines}`;
 }
 
-// The marker of a note's HTML, or null if the note isn't (or no longer is)
-// the MCP's. 'analysis': the result hash of the analysis (analysis
+// The marker of a note's HTML, or null if the note isn't the MCP's (any
+// more — a released note has the "-edited" marker). 'analysis': the result hash of the analysis (analysis
 // fingerprint); 'commit': the git commit of the build that wrote it; 'checked': the
 // date of the check; 'lines': the hashes of the lines the MCP wrote — each
 // null when absent.
 const MARKER_RE = /zotero-mcp:text-assessment attachment=([A-Z0-9]{8}) md5=([0-9a-f]{32}|-) analysis=([0-9a-f]{8}|\d+)(?: commit=([0-9a-f]{7,40}))?(?: checked=(\d{4}-\d{2}-\d{2}))?(?: lines=((?:[0-9a-f]{8},)*[0-9a-f]{8}))?/;
+// See the comment above MARKER_RE.
 function parseMarker(html) {
   const m = String(html || "").match(MARKER_RE);
   if (!m) return null;
@@ -138,6 +153,7 @@ function parseMarker(html) {
 // macOS. Files that are missing are skipped (their names are hashed with the
 // content, so a missing file still changes the result).
 const CODE_FILES = ["index.js", "document.js", "pdf-engine.js", "zotero-write.js", "analysis-fingerprint.js", "assess.js", "assess-worker.js", "jobs.js", "build-info.js", "package.json", "package-lock.json"];
+// See the comment above CODE_FILES.
 function codeHash(dir = dirname(fileURLToPath(import.meta.url)), files = CODE_FILES) {
   const h = createHash("sha1");
   for (const f of files) {
@@ -155,6 +171,7 @@ function codeHash(dir = dirname(fileURLToPath(import.meta.url)), files = CODE_FI
 // other analysis) and the original can't be rebuilt.
 const rebuildable = (old, content) => Boolean(old.lines) && JSON.stringify([content.title, ...content.lines].map(lineHash)) === JSON.stringify(old.lines);
 
+// HTML escaping and decoding of note text (the entities Zotero's editor writes).
 const escapeHtml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
 function decodeHtml(s) {
@@ -167,6 +184,7 @@ function decodeHtml(s) {
 // The text lines of a note: one per paragraph, heading or list item, in
 // order, without empty ones — numbered from 1 as they appear in Zotero.
 const BLOCK = /<(p|h[1-6]|li|pre|blockquote)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+// (see BLOCK above)
 function noteLines(html) {
   const out = [];
   for (const m of String(html || "").matchAll(BLOCK)) {
@@ -186,6 +204,7 @@ function noteHtml(marker, { title, lines }) {
   ].join("\n");
 }
 
+// Is this note line the MCP's marker line?
 const isMarkerLine = (text) => text.includes(MARKER);
 
 // Whether the MCP's note was edited, from the hashes in its marker. null: not
@@ -193,7 +212,7 @@ const isMarkerLine = (text) => text.includes(MARKER);
 // treated as edited). Else {known: true, edited, added: [{line, text}] — lines
 // the MCP didn't write, changed ones included —, removed: how many of the
 // MCP's lines are gone or changed, markerChanged: {line, text} when the
-// marker line itself was edited (seen on 2026-11-29: text appended), else null}.
+// marker line itself was edited (e.g. text appended to it), else null}.
 function noteEdits(html) {
   const marker = parseMarker(html);
   if (!marker) return null;
@@ -223,6 +242,7 @@ function noteEdits(html) {
 // original). Returns [{type: 'added' | 'changed' | 'deleted', line, text,
 // from?}] in the order of the note.
 const words = (s) => new Set(s.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []);
+// How many words two lines share, relative to the longer one (0–1).
 function similarity(x, y) {
   const a = words(x);
   const b = words(y);
@@ -233,6 +253,7 @@ function similarity(x, y) {
 }
 const CHANGED_SIMILARITY = 0.5;
 
+// See "Line-by-line comparison" above.
 function noteDiff(originalHtml, currentHtml) {
   const a = noteLines(originalHtml).map(unmarked);
   const b = noteLines(currentHtml).map(unmarked);
@@ -381,6 +402,7 @@ function modifiedHtml(html) {
   if (squash(decodeHtml(h[2].replace(/<[^>]+>/g, ""))).endsWith(MODIFIED.trim())) return s;
   return s.replace(h[0], `${h[1]}${h[2]}${MODIFIED}${h[3]}`);
 }
+// Does the note's title already end with " [modified]"?
 const isModified = (html) => modifiedHtml(html) === String(html);
 
 // The edited note handed back to its author: " [modified]" after the title
@@ -392,6 +414,7 @@ function releasedHtml(html) {
 
 // --- HTTP -------------------------------------------------------------------
 
+// The URL prefix of a library ({type: "group"|"user", id}) — /groups/<id> or /users/<id>.
 const prefix = (library) => {
   if (!library || !["group", "user"].includes(library.type) || !/^\d+$/.test(String(library.id))) {
     throw new Error(`Invalid library ${JSON.stringify(library)}.`);
@@ -406,6 +429,10 @@ function headerSeconds(headers, name) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
+// The writer: {checkWriteAccess, setTextTags, upsertNote, removeNote,
+// inspectNote}. apiKey: a Web API key with write access; enabled: the
+// ZOTERO_WRITE switch; commit: the build's git commit (MCP-build tag, note
+// marker). baseUrl, fetch, sleep and today are replaceable for tests.
 function createWriter({
   apiKey,
   enabled = (process.env.ZOTERO_WRITE || "false").toLowerCase() === "true",
