@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "MCP-Zotero sync state",
+  "version": "0.2.0",
+  "description": "Reports Zotero's sync state on the local server (/mcp-zotero/sync-state) and can start its sync (/mcp-zotero/sync) so MCP-Zotero can tell whether the local library matches the Web API.",
+  "applications": {
+    "zotero": {
+      "id": "mcp-zotero-sync@mcp-zotero",
+      "update_url": "https://raw.githubusercontent.com/ChristophPfeuffer/MCP-Zotero/main/zotero-plugin/updates.json",
+      "strict_min_version": "10.0",
+      "strict_max_version": "10.0.*"
+    }
+  }
+}

@@ -38,7 +38,7 @@ Downloads: only the build for this system, SHA-256 verified, no admin rights.
 
 1. runs `npm ci` (if needed) and the test suite in this repo — nothing is
    installed if a test fails;
-2. installs the program files (`index.js`, `document.js`, `pdf-engine.js`,
+2. installs the program files (`index.js`, `source.js`, `document.js`, `pdf-engine.js`,
    `zotero-write.js`, `analysis-fingerprint.js`, `assess.js`, `assess-worker.js`,
    `jobs.js`, `build-info.js`), `package.json` and `package-lock.json` to
    `%LOCALAPPDATA%\zotero-mcp` (macOS: `~/Library/Application Support/zotero-mcp`)
@@ -160,16 +160,26 @@ stay plain text.
 
 Three levels for items (`search_items`, `list_items_by_added`, `item_metadata`):
 
-- `detail: "summary"` (default for search and list): key, library, type, title,
-  creators by role, date, source, DOI, abstract excerpt, tags, added (date/user),
-  number of child items.
+Item answers use Zotero's own names, values and places: data fields under their
+Zotero names, meta properties under `meta`, `creators` and `tags` exactly as
+Zotero gives them (each creator with its `creatorType`; automatic tags with
+`type: 1`). Where the MCP gives less than Zotero, the name says so
+(`abstractExcerpt`); `meta.createdByUser` of a My Library item, which Zotero
+leaves empty, is the API key's owner with `libraryOwner: true`.
+
+- `detail: "summary"` (default for search and list): `key`, `library`,
+  `itemType`, `title`, `filename`, `creators`, `date`, where it was published
+  (`publicationTitle`, or the item type's field based on it, e.g. `bookTitle`),
+  `DOI`, `abstractExcerpt` (first 300 characters, `abstractTruncated` when
+  cut), `tags`, `dateAdded`, `meta.createdByUser`, `meta.numChildren`.
 - `detail: "all"` (default for `item_metadata`): no names listed in the code —
   everything non-empty Zotero returns for the item: all data fields (in Zotero's
-  order) and all meta properties, plus creators by role, tags (manual and
-  automatic separately) and who added it. New Zotero fields appear automatically.
+  order) as `data`, all meta properties as `meta`. New Zotero fields appear
+  automatically. `version` is left out: local API versions are not Web API
+  versions.
 - `fields: ["volume", "pages", "DOI", "numChildren"]`: any names, matched per item
-  against what that item actually has — computed names first (`creators` by role,
-  `tags`, `addedBy`), then data fields, then meta properties (`numChildren`,
+  against what that item actually has — `createdByUser` first (filled in for My
+  Library), then data fields, then meta properties (`numChildren`,
   `parsedDate`, `creatorSummary`, …). Per item the value, `null` if the item has
   the property but it's empty, and the name under `notInType` if it doesn't.
   Names found in none of the returned items are reported in `notes`, with a hint
@@ -415,6 +425,9 @@ Each annotation shows, when Zotero has the value:
   (N-th page of the file, from `annotationPosition.pageIndex`) when the label
   is no page number; left out if neither is known
 - `link` — opens the annotation in Zotero (see "Pages" above)
+- Zotero's own fields under Zotero's names: `annotationType`,
+  `annotationColor`, `annotationText`, `annotationComment`, `tags`,
+  `dateAdded`, `createdByUser`
 
 Checks on every page and on the count:
 
@@ -469,6 +482,9 @@ against both on 2026-11-30 (group DarTwin):
 - **Item fields.** The Web API lists an item type's creator types with the
   primary one first and the others by name, the local API in another order;
   `list_item_fields` gives the Web API's order in both modes.
+- **Tag order.** The Web API sorts an item's tags by code point, the local API
+  gives them in the order they were added; the MCP sorts them by code point in
+  both modes.
 - **Child count of child items.** For attachments, notes and annotations the
   local API gives `meta.numChildren: 0`, the Web API none; left out in both.
 - **Child count of parent items.** The Web API's `meta.numChildren` still
@@ -479,7 +495,7 @@ against both on 2026-11-30 (group DarTwin):
   in Web mode the MCP subtracts them, cached like the trash keys.
 - **Writes** always go through the Web API: the local API is read-only.
 - **Not evened out:**
-  - *Added by.* The local API returns no `meta.createdByUser`: `addedBy` is
+  - *Added by.* The local API returns no `meta.createdByUser`: it is
     missing in local mode, and an `added_by` filter says so instead of matching.
     The data isn't there to even this out.
   - *Annotations.* DarTwin had 570 annotations locally and 569 on the Web API

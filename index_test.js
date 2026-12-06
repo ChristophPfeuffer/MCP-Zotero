@@ -574,7 +574,7 @@ test("libraryRef: group/user with the ID form links use; name only if known", as
   assert.deepEqual(libraryRef({ type: "users", id: "1" }), { type: "user", id: "1" });
 });
 
-test("itemSummaryJson: compact overview; creators grouped by role (editors never shown as authors)", async () => {
+test("itemSummaryJson: compact overview in Zotero's names; creators and tags as Zotero gives them (each creator with its role)", async () => {
   const { itemSummaryJson } = await freshImport({});
   const s = itemSummaryJson(jsonItem());
   assert.deepEqual(s, {
@@ -582,41 +582,57 @@ test("itemSummaryJson: compact overview; creators grouped by role (editors never
     library: { type: "group", id: "6606399", name: "DarTwin" },
     itemType: "journalArticle",
     title: "A Paper",
-    creators: { author: ["Lovelace, Ada"], editor: ["Dingel, Edward"] },
+    creators: [
+      { creatorType: "author", firstName: "Ada", lastName: "Lovelace" },
+      { creatorType: "editor", firstName: "Edward", lastName: "Dingel" },
+    ],
     date: "2024",
-    source: { field: "publicationTitle", value: "Journal of Things" },
+    publicationTitle: "Journal of Things",
     DOI: "10.1/x",
-    tags: ["manual", "auto"],
+    tags: [{ tag: "manual" }, { tag: "auto", type: 1 }],
     dateAdded: "2026-09-01T10:00:00Z",
-    addedBy: { id: "5", username: "anna", name: "Anna M" },
-    numChildren: 2,
+    meta: { createdByUser: { id: "5", username: "anna", name: "Anna M" }, numChildren: 2 },
   });
 });
 
-test("itemSummaryJson: editor-only item (ASVA55BZ) has no 'author' key at all", async () => {
+test("itemSummaryJson: where it was published under the item type's own field (bookTitle for a book section)", async () => {
   const { itemSummaryJson } = await freshImport({});
-  const s = itemSummaryJson(jsonItem({ creators: [{ creatorType: "editor", firstName: "Susanne", lastName: "Solberg" }] }));
-  assert.deepEqual(s.creators, { editor: ["Solberg, Susanne"] });
+  const s = itemSummaryJson(jsonItem({ itemType: "bookSection", publicationTitle: undefined, bookTitle: "The Book" }));
+  assert.equal(s.bookTitle, "The Book");
+  assert.ok(!("publicationTitle" in s) && !("source" in s));
 });
 
-test("itemSummaryJson: long abstracts are cut to 300 characters and flagged", async () => {
+test("itemSummaryJson: an attachment shows title and filename apart", async () => {
+  const { itemSummaryJson } = await freshImport({});
+  const s = itemSummaryJson(jsonItem({ itemType: "attachment", title: "Full Text PDF", filename: "paper.pdf", creators: [] }));
+  assert.equal(s.title, "Full Text PDF");
+  assert.equal(s.filename, "paper.pdf");
+  const untitled = itemSummaryJson(jsonItem({ itemType: "attachment", title: "", filename: "paper.pdf" }));
+  assert.ok(!("title" in untitled), "no title -> no title (the filename is not put there)");
+});
+
+test("itemSummaryJson: long abstracts are cut to 300 characters as abstractExcerpt and flagged", async () => {
   const { itemSummaryJson } = await freshImport({});
   const s = itemSummaryJson(jsonItem({ abstractNote: "x".repeat(400) }));
-  assert.equal(s.abstractNote.length, 300);
+  assert.equal(s.abstractExcerpt.length, 300);
   assert.equal(s.abstractTruncated, true);
+  assert.ok(!("abstractNote" in s), "a cut abstract doesn't carry Zotero's name for the whole one");
+  const short = itemSummaryJson(jsonItem({ abstractNote: "short" }));
+  assert.equal(short.abstractExcerpt, "short");
+  assert.ok(!("abstractTruncated" in short));
 });
 
 test("itemAllJson: loops over everything — non-empty data fields in Zotero's order, all non-empty meta, no names listed", async () => {
   const { itemAllJson } = await freshImport({});
   const a = itemAllJson(jsonItem({ someFutureField: "new" }, { meta: { numChildren: 2, parsedDate: "2024", creatorSummary: "Lovelace", createdByUser: { id: 5, username: "anna", name: "Anna M" }, futureMeta: 1 } }));
-  assert.deepEqual(Object.keys(a.fields), ["title", "publicationTitle", "volume", "pages", "date", "DOI", "extra", "collections", "relations", "dateAdded", "dateModified", "someFutureField"]);
-  assert.ok(!("issue" in a.fields) && !("ISSN" in a.fields) && !("abstractNote" in a.fields), "empty fields are left out");
-  assert.ok(!("key" in a.fields) && !("version" in a.fields) && !("creators" in a.fields) && !("tags" in a.fields));
-  assert.equal(a.fields.someFutureField, "new", "a field the code has never heard of still shows up");
-  assert.deepEqual(a.creators, { author: ["Lovelace, Ada"], editor: ["Dingel, Edward"] });
-  assert.deepEqual(a.tags, ["manual"]);
-  assert.deepEqual(a.automaticTags, ["auto"]);
-  assert.deepEqual(a.addedBy, { id: "5", username: "anna", name: "Anna M" });
+  assert.deepEqual(Object.keys(a.data), ["title", "creators", "publicationTitle", "volume", "pages", "date", "DOI", "extra", "tags", "collections", "relations", "dateAdded", "dateModified", "someFutureField"]);
+  assert.ok(!("issue" in a.data) && !("ISSN" in a.data) && !("abstractNote" in a.data), "empty fields are left out");
+  assert.ok(!("key" in a.data) && !("version" in a.data) && !("itemType" in a.data), "key and itemType are in the head; version differs between the APIs");
+  assert.equal(a.data.someFutureField, "new", "a field the code has never heard of still shows up");
+  assert.deepEqual(a.data.creators, jsonItem().data.creators, "creators as Zotero gives them");
+  assert.deepEqual(a.data.tags, [{ tag: "manual" }, { tag: "auto", type: 1 }], "tags as Zotero gives them, automatic ones with type 1");
+  assert.ok(!("automaticTags" in a) && !("addedBy" in a) && !("fields" in a) && !("title" in a) && !("filename" in a));
+  assert.deepEqual(a.meta.createdByUser, { id: "5", username: "anna", name: "Anna M" });
   assert.equal(a.meta.numChildren, 2, "numChildren comes from meta (it was read from data before and never shown)");
   assert.equal(a.meta.creatorSummary, "Lovelace");
   assert.equal(a.meta.futureMeta, 1);
@@ -624,13 +640,13 @@ test("itemAllJson: loops over everything — non-empty data fields in Zotero's o
 
 test("itemFieldsJson: any names, resolved per item — computed, then data, then meta; null when empty; notInType when absent", async () => {
   const { itemFieldsJson } = await freshImport({});
-  const f = itemFieldsJson(jsonItem(), ["volume", "issue", "ISBN", "numChildren", "creatorSummary", "addedBy", "creators", "collections"]);
+  const f = itemFieldsJson(jsonItem(), ["volume", "issue", "ISBN", "numChildren", "creatorSummary", "createdByUser", "creators", "collections"]);
   assert.deepEqual(f.fields, {
     volume: "12",
     issue: null,
     numChildren: 2,
-    addedBy: { id: "5", username: "anna", name: "Anna M" },
-    creators: { author: ["Lovelace, Ada"], editor: ["Dingel, Edward"] },
+    createdByUser: { id: "5", username: "anna", name: "Anna M" },
+    creators: jsonItem().data.creators,
     collections: ["COL1"],
   });
   assert.deepEqual(f.notInType, ["ISBN", "creatorSummary"]);
@@ -648,8 +664,8 @@ test("lookupProperty: data field before meta property; unknown -> not found", as
 test("itemJson: fields win over detail; default detail is summary", async () => {
   const { itemJson } = await freshImport({});
   assert.ok("fields" in itemJson(jsonItem(), { detail: "all", fields: ["volume"] }));
-  assert.ok(!("fields" in itemJson(jsonItem())));
-  assert.ok("fields" in itemJson(jsonItem(), { detail: "all" }));
+  assert.ok(!("fields" in itemJson(jsonItem())) && !("data" in itemJson(jsonItem())));
+  assert.ok("data" in itemJson(jsonItem(), { detail: "all" }));
 });
 
 test("normalizeFieldList: trims and de-duplicates; no fixed list of allowed names", async () => {
@@ -663,20 +679,20 @@ test("normalizeFieldList: trims and de-duplicates; no fixed list of allowed name
 test("missingFieldNotes: names found in no returned item are reported, with a capitalisation hint", async () => {
   const { missingFieldNotes } = await freshImport({});
   const items = [jsonItem()];
-  assert.deepEqual(missingFieldNotes(["volume", "numChildren", "addedBy"], items), []);
+  assert.deepEqual(missingFieldNotes(["volume", "numChildren", "createdByUser"], items), []);
   const notes = missingFieldNotes(["doi", "nonsense"], items);
   assert.match(notes[0], /'doi'.*did you mean 'DOI'/);
   assert.match(notes[1], /'nonsense' exists in none of the returned items/);
   assert.deepEqual(missingFieldNotes(["x"], []), [], "no items -> nothing to say about names");
 });
 
-test("annotationJson: page as 'p. <label>' or 'pos.\u00a0N', link with the annotation, text/comment; absent values left out", async () => {
+test("annotationJson: Zotero's names; page as 'p. <label>' or 'pos.\u00a0N', link with the annotation; absent values left out", async () => {
   const { annotationJson } = await freshImport({});
   const a = annotationJson({
     key: "AN1",
     data: { itemType: "annotation", annotationType: "highlight", annotationPageLabel: "345", annotationPosition: '{"pageIndex":11}', annotationText: "hi", annotationColor: "#ffd400", annotationComment: "" , tags: [] },
   });
-  assert.deepEqual(a, { key: "AN1", type: "highlight", page: "p.\u00a0345", color: "#ffd400", text: "hi" });
+  assert.deepEqual(a, { key: "AN1", annotationType: "highlight", page: "p.\u00a0345", annotationColor: "#ffd400", annotationText: "hi" });
   const first = annotationJson({ key: "AN0", data: { annotationType: "note", annotationPosition: '{"pageIndex":0}' } });
   assert.equal(first.page, "pos.\u00a01", "no label -> the place in the file, counted from 1 (position 0 isn't dropped)");
   const roman = annotationJson({ key: "AN2", data: { annotationPageLabel: "xiv", annotationPosition: '{"pageIndex":15}' } });
@@ -1017,6 +1033,36 @@ test("resolveFullText: 404 on both /fulltext and /items -> 'not-found'", async (
   const result = await resolveFullText("NOPE");
   assert.equal(result.status, "not-found");
   assert.ok(result.detail.includes("My Library"));
+});
+
+test("resolveFullText: a failed /fulltext request (not a 404) is thrown, never reported as a missing index", async () => {
+  const { resolveFullText } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = fakeFetchQueue([
+    { status: 200, body: JSON.stringify({ userID: 1 }) },
+    { status: 200, body: JSON.stringify([]) },
+    { status: 500, body: "Internal error" }, // /fulltext
+    { status: 200, body: JSON.stringify({ key: "QRVTK22D", data: {} }) }, // /items would answer — must not be asked
+  ]);
+  await assert.rejects(() => resolveFullText("QRVTK22D"), (e) => e.status === 500);
+});
+
+test("resolveFullText: 404 on /fulltext, then a failed /items request -> thrown, never 'not-found'", async () => {
+  const { resolveFullText } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = fakeFetchQueue([
+    { status: 200, body: JSON.stringify({ userID: 1 }) },
+    { status: 200, body: JSON.stringify([]) },
+    { status: 404, body: "{}" }, // /fulltext
+    { status: 403, body: "Forbidden" }, // /items
+  ]);
+  await assert.rejects(() => resolveFullText("QRVTK22D"), (e) => e.status === 403);
+});
+
+test("resolveFullText: a network failure is thrown with its own message", async () => {
+  const { resolveFullText } = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = async () => {
+    throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
+  };
+  await assert.rejects(() => resolveFullText("QRVTK22D", "group", "6606399"), (e) => !/does not exist|no full-text index/i.test(e.message));
 });
 
 test("formatFullTextResult produces a distinct, informative message for each status", async () => {
@@ -2539,7 +2585,7 @@ test("tools end to end: JSON answers from search_items, item_metadata, list_item
     assert.equal(search.items[0].library.name, "DarTwin");
 
     const all = await call("item_metadata", { item_key: "K1" });
-    assert.equal(all.item.fields.volume, "12", "item_metadata defaults to detail 'all'");
+    assert.equal(all.item.data.volume, "12", "item_metadata defaults to detail 'all'");
     assert.equal(all.item.meta.numChildren, 2);
 
     const only = await call("item_metadata", { item_key: "K1", fields: ["volume", "ISBN"] });
@@ -2560,7 +2606,7 @@ test("tools end to end: JSON answers from search_items, item_metadata, list_item
     const ann = await call("get_annotations", { attachment_key: "PDF1" });
     assert.equal(ann.status.complete, true);
     assert.equal(ann.status.total, 1);
-    assert.deepEqual(ann.annotations[0], { key: "AN1", type: "highlight", page: "p.\u00a03", link: "zotero://open-pdf/groups/6606399/items/PDF1?page=3&annotation=AN1", text: "t" }, "PDF1 lives in DarTwin: the link names the group");
+    assert.deepEqual(ann.annotations[0], { key: "AN1", annotationType: "highlight", page: "p.\u00a03", link: "zotero://open-pdf/groups/6606399/items/PDF1?page=3&annotation=AN1", annotationText: "t" }, "PDF1 lives in DarTwin: the link names the group");
 
     const libs = await call("list_libraries", {});
     assert.deepEqual(libs.libraries.map((l) => l.name), ["My Library", "DarTwin"]);

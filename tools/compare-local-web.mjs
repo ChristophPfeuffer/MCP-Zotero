@@ -7,8 +7,8 @@
 // Read-only. Reads ZOTERO_API_KEY from Claude Desktop's config (entry
 // "zotero"). The calls use DarTwin (groups/6606399) and keys checked on
 // 2026-11-30 (see README "Local API vs Web API"). Expected differences:
-// list_libraries' mode and the user library's id, and addedBy (the local API
-// has no createdByUser) — the rest should be "same".
+// list_libraries' mode and the user library's id, and createdByUser (the
+// local API has none) — the rest should be "same".
 
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -76,11 +76,11 @@ else {
   };
   for (const [label] of CALLS) {
     const l = out.local[label], w = out.web[label];
-    const d = diff({ isError: l.isError, content: l.content.map(parse) }, { isError: w.isError, content: w.content.map(parse) }).filter((x) => !/\/addedBy|createdByUser/.test(x));
+    const d = diff({ isError: l.isError, content: l.content.map(parse) }, { isError: w.isError, content: w.content.map(parse) }).filter((x) => !/createdByUser/.test(x));
     console.log(`${d.length ? "DIFF" : "same"}  ${label}  (local ${l.ms} ms, web ${w.ms} ms)`);
     for (const line of d) console.log(`      ${line}`);
   }
-  console.log("(addedBy / createdByUser left out: the local API doesn't have them)");
+  console.log("(createdByUser left out: the local API doesn't have it)");
 }
 
 async function child(mode, outFile) {

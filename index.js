@@ -9,8 +9,8 @@
 //
 // Configuration is via environment variables:
 //
-//   ZOTERO_LOCAL      "true" to use Zotero's local API (http://127.0.0.1:23119),
-//                     "false" (default) to use the Zotero Web API (https://api.zotero.org)
+//   ZOTERO_LOCAL      "true" to use Zotero's local API, "false" (default) to
+//                     use the Zotero Web API (base URLs: source.js)
 //   ZOTERO_API_KEY    Required when ZOTERO_LOCAL=false. Not needed for local reads.
 //
 // In local mode there's only ever one library (whatever's open in Zotero), so
@@ -31,12 +31,14 @@ import { createJobManager } from "./jobs.js";
 import { buildInfo } from "./build-info.js";
 import { homedir } from "node:os";
 import { readPdf, openPdfDocument, renderRegion, snapshotHtml, parseHtml, isZip, closePdf } from "./pdf-engine.js";
+import { createSources, readMode, isLocalUrl } from "./source.js";
 
 const API_KEY = process.env.ZOTERO_API_KEY || "";
-const USE_LOCAL = (process.env.ZOTERO_LOCAL || "false").toLowerCase() === "true";
-const BASE_URL = USE_LOCAL ? "http://127.0.0.1:23119/api" : "https://api.zotero.org";
+// Which API a read goes to: source.js (the configured mode, chosen per tool
+// call by defineTool).
+const sources = createSources({ mode: readMode(process.env), apiKey: API_KEY });
 
-if (!USE_LOCAL && !API_KEY) {
+if (!sources.configured.local && !API_KEY) {
   console.error(
     "[zotero-annotations] Warning: ZOTERO_API_KEY is not set. " +
       "Required for any Web API calls. Create one at https://www.zotero.org/settings/keys"
@@ -81,7 +83,7 @@ function buildApiError(url, status, statusText, bodyText) {
   }
 
   const meaning =
-    USE_LOCAL && status === 403
+    isLocalUrl(url) && status === 403
       ? `Forbidden - Zotero's local API is not enabled (or refused the request). ${LOCAL_API_SETTING}`
       : STATUS_MEANINGS[status] || "Unrecognized status — see the Zotero Web API docs.";
   const lines = [
@@ -134,7 +136,7 @@ function isNetworkError(err) {
 // An Error for a request that never got an answer (connection refused, DNS,
 // TLS, timeout): which server, the likely cause and what to try; the API key
 // is redacted. Marked .networkError.
-function buildNetworkError(url, err, useLocal = USE_LOCAL) {
+function buildNetworkError(url, err, useLocal = isLocalUrl(url)) {
   const code = (err && err.cause && err.cause.code) || (err && err.code) || null;
   const detail = code || (err && err.message) || "unknown network error";
   const safeUrl = API_KEY ? url.split(API_KEY).join("***REDACTED***") : url;
@@ -249,7 +251,7 @@ async function zoteroFetchRaw(path) {
   if (!API_KEY) {
     throw new Error("ZOTERO_API_KEY is required for this operation.");
   }
-  const url = `${BASE_URL}${path}`;
+  const url = `${sources.forKind("libraries").base}${path}`;
   const res = await zoteroFetch(url, {
     headers: { Accept: "application/json", "Zotero-API-Key": API_KEY },
   });
@@ -266,10 +268,9 @@ async function zoteroFetchRaw(path) {
 // so callers can tell "not in this library" (404) from real failures (auth,
 // network, …).
 async function singleFetch(type, id, path, { withTotal = false } = {}) {
-  const url = `${BASE_URL}/${type}/${encodeURIComponent(id)}${path}`;
-  const headers = { Accept: "application/json" };
-  if (!USE_LOCAL && API_KEY) headers["Zotero-API-Key"] = API_KEY;
-  const res = await zoteroFetch(url, { headers });
+  const src = sources.forKind(/\/fulltext(\?|$)/.test(path) ? "fulltext" : "items");
+  const url = `${src.base}/${type}/${encodeURIComponent(id)}${path}`;
+  const res = await zoteroFetch(url, { headers: sources.headers(src, { Accept: "application/json" }) });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw buildApiError(url, res.status, res.statusText, body);
@@ -280,14 +281,26 @@ async function singleFetch(type, id, path, { withTotal = false } = {}) {
   return { data, total: parseTotalResults(res), totalRaw: rawHeader === undefined ? null : rawHeader };
 }
 
-// Removes meta.numChildren from attachments, notes and annotations, in place
-// (arrays keep their length). The local API gives them numChildren: 0, the
-// Web API leaves it out; results must be the same in both modes, and a child
-// item's child count says nothing useful.
+// Evens out what the two APIs give for the same item, in place (arrays keep
+// their length):
+// - meta.numChildren is removed from attachments, notes and annotations: the
+//   local API gives them numChildren: 0, the Web API leaves it out, and a
+//   child item's child count says nothing useful.
+// - data.tags are sorted by code point (stable).
+//   Decision: tags in the Web API's order in both modes.
+//   Why: the Web API sorts an item's tags by code point ("Digital Twin
+//     Platform" before "Digital transformation"); the local API gives them in
+//     the order they were added (DarTwin BETJETMN, 1 of 50 search results,
+//     2026-12-06; Uwe: "lokal soll genau sortieren wie web").
+//   Alternatives: sort only in local mode — the same rule for both is
+//     simpler and changes nothing for the Web API; a locale sort — not the
+//     Web API's order.
 const CHILD_TYPES = new Set(["attachment", "note", "annotation"]);
+const byCodePoint = (a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0);
 function sameMeta(data) {
   for (const it of Array.isArray(data) ? data : [data]) {
     if (it && it.meta && it.data && CHILD_TYPES.has(it.data.itemType)) delete it.meta.numChildren;
+    if (it && it.data && Array.isArray(it.data.tags) && it.data.tags.length > 1) it.data.tags.sort(byCodePoint);
   }
   return data;
 }
@@ -332,8 +345,11 @@ function parseTotalResults(res) {
 //   differ between the two modes.
 // ---------------------------------------------------------------------------
 
-// Cached trash state per library: "groups/6606399" → {version, keys: Set,
-// parents: Map attachment → parent, trashedChildren: Map parent → count}.
+// Cached trash state per source and library: "<base> groups/6606399" →
+// {version, keys: Set, parents: Map attachment → parent, trashedChildren:
+// Map parent → count}. Keyed by source: a local API version is no Web API
+// version, so one source's version must never go to the other as
+// If-Modified-Since-Version (a wrong 304 would keep a wrong trash).
 const trashCache = new Map();
 
 // The URL form of a library type: "group"/"user" (as the tools take it) or
@@ -356,12 +372,12 @@ const urlType = (type) => normalizeType(type) || type;
 //   (c) leave the difference documented.
 async function trashOf(type, id) {
   const t = urlType(type);
-  const cacheKey = `${t}/${id}`;
+  const src = sources.forKind("items");
+  const cacheKey = `${src.base} ${t}/${id}`;
   const cached = trashCache.get(cacheKey);
-  const headers = {};
-  if (!USE_LOCAL && API_KEY) headers["Zotero-API-Key"] = API_KEY;
+  const headers = sources.headers(src);
   if (cached && cached.version) headers["If-Modified-Since-Version"] = cached.version;
-  const url = `${BASE_URL}/${t}/${encodeURIComponent(id)}/items/trash?format=keys`;
+  const url = `${src.base}/${t}/${encodeURIComponent(id)}/items/trash?format=keys`;
   const res = await zoteroFetch(url, { headers });
   if (res.status === 304 && cached) return cached;
   if (!res.ok) {
@@ -371,10 +387,10 @@ async function trashOf(type, id) {
   const text = await res.text();
   const version = res.headers && typeof res.headers.get === "function" ? res.headers.get("Last-Modified-Version") : null;
   const entry = { version: version || null, keys: new Set(text.split("\n").map((s) => s.trim()).filter(Boolean)), parents: new Map(), trashedChildren: new Map() };
-  if (!USE_LOCAL) {
+  if (!src.local) {
     for (let start = 0; ; start += 100) {
-      const pageUrl = `${BASE_URL}/${t}/${encodeURIComponent(id)}/items/trash?itemType=${encodeURIComponent("attachment || note")}&format=json&limit=100&start=${start}`;
-      const pr = await zoteroFetch(pageUrl, { headers: { Accept: "application/json", ...(API_KEY ? { "Zotero-API-Key": API_KEY } : {}) } });
+      const pageUrl = `${src.base}/${t}/${encodeURIComponent(id)}/items/trash?itemType=${encodeURIComponent("attachment || note")}&format=json&limit=100&start=${start}`;
+      const pr = await zoteroFetch(pageUrl, { headers: sources.headers(src, { Accept: "application/json" }) });
       if (!pr.ok) {
         const body = await pr.text().catch(() => "");
         throw buildApiError(pageUrl, pr.status, pr.statusText, body);
@@ -466,7 +482,9 @@ function clearTrashCache() {
 // Library discovery
 // ---------------------------------------------------------------------------
 
-let cachedLibrariesPromise = null; // Promise<[{ type, id, name }]>
+// Per source (base URL): Promise<[{ type, id, name }]>. The user library's
+// id differs between the APIs (0 locally), so the lists are kept apart.
+const librariesPromises = new Map();
 
 // Who owns the API key (= who "added" every item in My Library, since
 // personal-library items carry no meta.createdByUser). Filled as a side
@@ -483,7 +501,9 @@ function getKeyOwner() {
 // the user library first, then every group. Asked once per process (the
 // in-flight promise is shared; a failure is not cached).
 async function getAccessibleLibraries() {
-  if (USE_LOCAL) {
+  const src = sources.forKind("libraries");
+  let cachedLibrariesPromise = librariesPromises.get(src.base) || null;
+  if (src.local) {
     // The local API knows the user library as /users/0 and lists the groups
     // under /users/0/groups, as the Web API does under /users/<id>/groups —
     // so both modes list the same libraries (only the user library's id
@@ -491,7 +511,7 @@ async function getAccessibleLibraries() {
     if (!cachedLibrariesPromise) {
       cachedLibrariesPromise = (async () => {
         const libs = [{ type: "users", id: "0", name: "My Library" }];
-        const url = `${BASE_URL}/users/0/groups`;
+        const url = `${src.base}/users/0/groups`;
         const res = await zoteroFetch(url, { headers: { Accept: "application/json" } });
         if (!res.ok) {
           const body = await res.text().catch(() => "");
@@ -500,9 +520,10 @@ async function getAccessibleLibraries() {
         for (const g of await res.json()) libs.push({ type: "groups", id: String(g.id), name: (g.data && g.data.name) || null });
         return libs;
       })().catch((e) => {
-        cachedLibrariesPromise = null;
+        librariesPromises.delete(src.base);
         throw e;
       });
+      librariesPromises.set(src.base, cachedLibrariesPromise);
     }
     return cachedLibrariesPromise;
   }
@@ -527,9 +548,10 @@ async function getAccessibleLibraries() {
     })().catch((e) => {
       // Don't cache a failed lookup — let the next call retry from scratch
       // (e.g. transient network issue) instead of permanently failing.
-      cachedLibrariesPromise = null;
+      librariesPromises.delete(src.base);
       throw e;
     });
+    librariesPromises.set(src.base, cachedLibrariesPromise);
   }
   return cachedLibrariesPromise;
 }
@@ -632,13 +654,15 @@ async function fetchAcrossLibraries(path, explicitType, explicitId, { withTotal 
       throw e;
     }
   }
-  throw new Error(
+  // status 404 like a pinned library's answer: callers tell "not there" from
+  // a failed request by the status alone (resolveFullText)
+  throw Object.assign(new Error(
     `Item not found in any accessible library. Checked ${libs.length} ` +
       `librar${libs.length === 1 ? "y" : "ies"}:\n${checked.join("\n")}\n\n` +
       `If you expect this item to exist, verify the item_key is correct (it's ` +
       `case-sensitive and library-specific), or run list_libraries to confirm ` +
       `this API key actually has access to the library it's supposed to be in.`
-  );
+  ), { status: 404 });
 }
 
 // ---------------------------------------------------------------------------
@@ -1074,6 +1098,14 @@ function formatCompletenessReport({ noAttachment, indexAudit }, { checkNoIndex =
 // library" OR "item exists but has no full-text index there". This function
 // disambiguates with a follow-up existence check on /items/<key> instead of
 // guessing, and returns a structured result the tool handler formats.
+// Decision: only a 404 means "no index" / "not found"; any other failure
+//   (403, 429/503 after the retries, 5xx, network) is thrown as the error it
+//   is.
+// Why: every failure used to be read as a 404 — a server error showed up as
+//   "no full-text index (HTTP 404)", and if the existence check failed too,
+//   as "Confirmed: … does not exist".
+// Alternatives: a status "error" in the result — the callers would each
+//   have to remember to check it; a thrown error already reaches the user.
 // ---------------------------------------------------------------------------
 
 async function resolveFullText(item_key, library_type, library_id) {
@@ -1104,10 +1136,12 @@ async function resolveFullText(item_key, library_type, library_id) {
       totalChars: data.totalChars,
     };
   } catch (e) {
+    if (e.status !== 404) throw e;
     try {
       const { library } = await fetchAcrossLibraries(`/items/${encodeURIComponent(key)}?format=json`, library_type, library_id);
       return { status: "exists-no-index", library };
     } catch (e2) {
+      if (e2.status !== 404) throw e2;
       return { status: "not-found", detail: e2.message };
     }
   }
@@ -1272,7 +1306,7 @@ async function fetchAllAnnotations(
 
   // Step 2: one target, one bounded loop.
   const target = countSource === "header" ? Math.max(total - start, 0) : maxAnnotations;
-  const pageSize = USE_LOCAL ? Math.max(target, 1) : ANNOTATION_PAGE_SIZE; // local API has no max limit
+  const pageSize = sources.forKind("items").local ? Math.max(target, 1) : ANNOTATION_PAGE_SIZE; // local API has no max limit
 
   const annotations = [];
   let fetches = 0;
@@ -1464,10 +1498,9 @@ async function fetchAttachmentFile(attachmentKey, library_type, library_id, { ca
   const cacheFile = cache && d.md5 ? join(CACHE_DIR, `${d.md5}.${ext}`) : null;
   if (cacheFile && existsSync(cacheFile)) return { item, library, bytes: readFileSync(cacheFile), notes: [] };
 
-  const url = `${BASE_URL}/${library.type}/${encodeURIComponent(library.id)}/items/${encodeURIComponent(key)}/file`;
-  const headers = {};
-  if (!USE_LOCAL && API_KEY) headers["Zotero-API-Key"] = API_KEY;
-  const res = await zoteroFetch(url, { headers, redirect: "manual" });
+  const src = sources.forKind("file");
+  const url = `${src.base}/${library.type}/${encodeURIComponent(library.id)}/items/${encodeURIComponent(key)}/file`;
+  const res = await zoteroFetch(url, { headers: sources.headers(src), redirect: "manual" });
   let bytes;
   if (res.status >= 300 && res.status < 400) {
     const loc = res.headers.get("location");
@@ -2212,15 +2245,17 @@ function creatorFields(creators) {
 // list_item_fields with a locale to look those up when needed.
 //
 // Three levels for items (search_items, list_items_by_added, item_metadata):
-//   detail "summary"  quick overview: key, library, type, title, creators by
-//                     role, date, source, DOI, abstract excerpt, tags, added.
+//   detail "summary"  quick overview: key, library, itemType, title,
+//                     filename, creators, date, where published (e.g.
+//                     publicationTitle, bookTitle), DOI, abstractExcerpt,
+//                     tags, dateAdded, meta.createdByUser, meta.numChildren.
 //   detail "all"      no names listed anywhere: loops over everything Zotero
 //                     returns for the item — every non-empty data field (in
-//                     Zotero's order) and every non-empty meta property —
-//                     plus creators by role, tags and who added it.
+//                     Zotero's order) as "data" and every non-empty meta
+//                     property as "meta".
 //   fields [...]      any names, matched per item against what that item
-//                     actually has: computed names first (creators, tags,
-//                     addedBy), then data fields, then meta properties. The
+//                     actually has: createdByUser first (filled in for My
+//                     Library), then data fields, then meta properties. The
 //                     value, null if the item has the property but it's
 //                     empty, and the name under "notInType" if the item has
 //                     no such property (Zotero only returns data fields valid
@@ -2231,15 +2266,36 @@ function creatorFields(creators) {
 // "errors".
 // ---------------------------------------------------------------------------
 
-// Data keys that aren't item content (identity/versioning) or that are
-// shown reshaped (creators by role, tags as plain names).
-const RESHAPED_DATA_KEYS = new Set(["key", "version", "itemType", "creators", "tags"]);
+// Decision: item answers use Zotero's own field names, values and places
+//   (data fields as Zotero names them, meta properties under 'meta');
+//   where the MCP gives less than Zotero, the name says so
+//   (abstractExcerpt); where it adds to Zotero's value, the name stays
+//   (meta.createdByUser of My Library, filled from the key owner).
+// Why: one vocabulary for every tool, the same as list_item_fields and
+//   Zotero's documentation; the earlier own names (source, addedBy,
+//   creators by role, tags as names with automaticTags apart, fields) said
+//   different things under one name — 'tags' held the automatic tags in the
+//   summary but not with detail 'all'. Grouping creators by role came from
+//   an MCP bug (editors listed as authors), not from Zotero: Zotero's list
+//   already carries each creator's role, and grouping dropped first/last
+//   name, person vs institution and the order.
+// Alternatives: (a) keep the own names and document them — two vocabularies;
+//   (b) Zotero names with the MCP's reshaped values — the same name would
+//   mean two things.
+// Left out of 'data': key and itemType (in the head), version (a local API
+//   version is not a Web API version, so it would differ between the modes).
+const DATA_KEYS_NOT_SHOWN = new Set(["key", "version", "itemType"]);
 
-// Where an item was published, first non-empty wins (summary "source").
-const SOURCE_FIELDS = [
+// Where an item was published: the first non-empty of Zotero's
+// publicationTitle and the fields based on it (Zotero's schema maps
+// bookTitle, proceedingsTitle, … to the base field publicationTitle),
+// shown under the item type's own field name.
+const PUBLICATION_FIELDS = [
   "publicationTitle", "bookTitle", "proceedingsTitle", "websiteTitle", "blogTitle",
-  "forumTitle", "encyclopediaTitle", "dictionaryTitle", "programTitle",
+  "forumTitle", "encyclopediaTitle", "dictionaryTitle", "programTitle", "sessionTitle",
 ];
+// The summary's abstract: at most this many characters, as abstractExcerpt.
+const ABSTRACT_EXCERPT_CHARS = 300;
 
 // A tool answer with obj as JSON text.
 function jsonResult(obj) {
@@ -2312,9 +2368,10 @@ function userRef(u) {
   return Object.keys(ref).length ? ref : null;
 }
 
-// Who added the item: from meta.createdByUser, or the key owner for My
-// Library; null if Zotero doesn't say.
-function addedByRef(item) {
+// Who added the item, as Zotero's meta.createdByUser ({id, username,
+// name}); for My Library, where Zotero has none, the key owner with
+// libraryOwner: true; null if Zotero doesn't say.
+function createdByUserRef(item) {
   const info = resolveAddedBy(item);
   if (info.source === "unknown") return null;
   const ref = userRef(info);
@@ -2322,28 +2379,10 @@ function addedByRef(item) {
   return ref;
 }
 
-// {author: ["Last, First", …], editor: [...], …} — only roles that occur.
-function creatorsByRole(creators) {
-  const out = {};
-  for (const [role, names] of extractCreatorsByType(creators)) out[role] = names;
-  return out;
-}
-
-// An item's tags: their names, or {manual, automatic} with splitAutomatic.
-function tagsOf(d, { splitAutomatic = false } = {}) {
-  const tags = Array.isArray(d.tags) ? d.tags : [];
-  if (!splitAutomatic) return tags.map((t) => t.tag);
-  return {
-    manual: tags.filter((t) => t.type !== 1).map((t) => t.tag),
-    automatic: tags.filter((t) => t.type === 1).map((t) => t.tag),
-  };
-}
-
-// Names that don't exist as such in Zotero's data and are computed here.
+// Values the MCP fills in where Zotero's own may be missing (see
+// createdByUserRef); looked up before Zotero's data and meta.
 const COMPUTED_FIELDS = {
-  creators: (item) => creatorsByRole((item.data || {}).creators),
-  tags: (item) => tagsOf(item.data || {}),
-  addedBy: (item) => addedByRef(item),
+  createdByUser: (item) => createdByUserRef(item),
 };
 
 // Looks one name up in one item: computed name, then data field, then meta
@@ -2362,61 +2401,65 @@ function propertyNames(item) {
   return [...Object.keys(COMPUTED_FIELDS), ...Object.keys(item.data || {}), ...Object.keys(item.meta || {})];
 }
 
-// The fields every item answer starts with: key, library, type, title.
+// The fields every item answer starts with: key, library, itemType, title,
+// filename (Zotero's fields, each only when present).
 function itemHead(item) {
   const d = item.data || {};
   const head = { key: item.key, library: libraryRef(item._library), itemType: d.itemType };
-  const title = d.title || d.filename;
-  if (title) head.title = title;
+  if (d.title) head.title = d.title;
+  if (d.filename) head.filename = d.filename;
   return head;
 }
 
-// An item for detail 'summary': head, creators by role, date, source, DOI,
-// abstract excerpt, tags, added (and by whom), child count.
+// Zotero's meta with createdByUser filled in where Zotero has none (see
+// createdByUserRef); only non-empty values.
+function metaJson(item) {
+  const meta = {};
+  for (const [k, v] of Object.entries(item.meta || {})) {
+    if (k !== "createdByUser" && (isFilled(v) || typeof v === "number")) meta[k] = v;
+  }
+  const by = createdByUserRef(item);
+  if (by) meta.createdByUser = by;
+  return meta;
+}
+
+// An item for detail 'summary': head, creators, date, where published, DOI,
+// abstract excerpt, tags, dateAdded, and meta.createdByUser / meta.numChildren.
 function itemSummaryJson(item) {
   const d = item.data || {};
-  const meta = item.meta || {};
   const out = itemHead(item);
-  const creators = creatorsByRole(d.creators);
-  if (isFilled(creators)) out.creators = creators;
+  if (isFilled(d.creators)) out.creators = d.creators;
   if (d.date) out.date = d.date;
-  const src = SOURCE_FIELDS.find((f) => isFilled(d[f]));
-  if (src) out.source = { field: src, value: d[src] };
+  const pub = PUBLICATION_FIELDS.find((f) => isFilled(d[f]));
+  if (pub) out[pub] = d[pub];
   if (d.DOI) out.DOI = d.DOI;
   if (d.abstractNote) {
-    out.abstractNote = d.abstractNote.slice(0, 300);
-    if (d.abstractNote.length > 300) out.abstractTruncated = true;
+    out.abstractExcerpt = d.abstractNote.slice(0, ABSTRACT_EXCERPT_CHARS);
+    if (d.abstractNote.length > ABSTRACT_EXCERPT_CHARS) out.abstractTruncated = true;
   }
-  const tags = tagsOf(d);
-  if (tags.length) out.tags = tags;
+  if (isFilled(d.tags)) out.tags = d.tags;
   if (d.dateAdded) out.dateAdded = d.dateAdded;
-  const by = addedByRef(item);
-  if (by) out.addedBy = by;
-  if (typeof meta.numChildren === "number") out.numChildren = meta.numChildren;
+  const full = metaJson(item);
+  const meta = {};
+  if (full.createdByUser) meta.createdByUser = full.createdByUser;
+  if (typeof full.numChildren === "number") meta.numChildren = full.numChildren;
+  if (isFilled(meta)) out.meta = meta;
   return out;
 }
 
-// No property names needed: everything non-empty that Zotero returns.
+// No property names needed: everything non-empty that Zotero returns, as
+// Zotero's data and meta.
 function itemAllJson(item) {
   const d = item.data || {};
   const out = itemHead(item);
-  delete out.title; // it's in fields, in Zotero's order
-  const fields = {};
+  delete out.title; // in data, in Zotero's order
+  delete out.filename;
+  const data = {};
   for (const [k, v] of Object.entries(d)) {
-    if (!RESHAPED_DATA_KEYS.has(k) && isFilled(v)) fields[k] = v;
+    if (!DATA_KEYS_NOT_SHOWN.has(k) && isFilled(v)) data[k] = v;
   }
-  out.fields = fields;
-  const creators = creatorsByRole(d.creators);
-  if (isFilled(creators)) out.creators = creators;
-  const tags = tagsOf(d, { splitAutomatic: true });
-  if (tags.manual.length) out.tags = tags.manual;
-  if (tags.automatic.length) out.automaticTags = tags.automatic;
-  const by = addedByRef(item);
-  if (by) out.addedBy = by;
-  const meta = {};
-  for (const [k, v] of Object.entries(item.meta || {})) {
-    if (isFilled(v) || typeof v === "number") meta[k] = v;
-  }
+  out.data = data;
+  const meta = metaJson(item);
   if (isFilled(meta)) out.meta = meta;
   return out;
 }
@@ -2473,10 +2516,9 @@ function missingFieldNotes(fields, items) {
 
 // Zotero's schema endpoints (field and type names) — not tied to a library.
 async function schemaFetch(pathAndQuery) {
-  const url = `${BASE_URL}${pathAndQuery}`;
-  const headers = { Accept: "application/json" };
-  if (!USE_LOCAL && API_KEY) headers["Zotero-API-Key"] = API_KEY;
-  const res = await zoteroFetch(url, { headers });
+  const src = sources.forKind("schema");
+  const url = `${src.base}${pathAndQuery}`;
+  const res = await zoteroFetch(url, { headers: sources.headers(src, { Accept: "application/json" }) });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw buildApiError(url, res.status, res.statusText, body);
@@ -2494,19 +2536,19 @@ function annotationJson(item, ctx = null) {
   const put = (k, v) => {
     if (isFilled(v) || typeof v === "number") out[k] = v;
   };
-  put("type", d.annotationType);
+  put("annotationType", d.annotationType);
   const position = annotationPositionIndex(d);
   const label = d.annotationPageLabel;
   const kind = pageNumberKind(label, { fromPdf: true });
   if (kind && pageNumberValueOf(label, kind) >= 1) put("page", `p.\u00a0${label}`);
   else if (position !== null) put("page", `pos.\u00a0${position + 1}`);
   if (ctx && position !== null) put("link", pdfLink(ctx.library, ctx.attachmentKey, position, item.key));
-  put("color", d.annotationColor);
-  put("text", d.annotationText);
-  put("comment", d.annotationComment);
-  put("tags", tagsOf(d));
+  put("annotationColor", d.annotationColor);
+  put("annotationText", d.annotationText);
+  put("annotationComment", d.annotationComment);
+  put("tags", d.tags);
   put("dateAdded", d.dateAdded);
-  put("addedBy", userRef(item.meta && item.meta.createdByUser));
+  put("createdByUser", userRef(item.meta && item.meta.createdByUser));
   return out;
 }
 
@@ -2569,10 +2611,12 @@ const outputParams = {
     .enum(["summary", "all"])
     .optional()
     .describe(
-      "'summary': quick overview per item (key, library, type, title, creators by role, date, source, DOI, " +
-        "abstract excerpt, tags, added, child count). 'all': everything non-empty Zotero returns for the item — " +
-        "all data fields and meta properties — plus creators by role, tags and who added it. Ignored when " +
-        "'fields' is given."
+      "Zotero's field names throughout. 'summary': quick overview per item (key, library, itemType, title, " +
+        "filename, creators, date, where published — publicationTitle or e.g. bookTitle —, DOI, abstractExcerpt " +
+        "(first 300 characters; abstractTruncated when cut), tags, dateAdded, meta.createdByUser, meta.numChildren). " +
+        "'all': everything non-empty Zotero returns for the item, as 'data' (all data fields) and 'meta' (all meta " +
+        "properties). meta.createdByUser of a My Library item is the key owner (libraryOwner: true), since Zotero " +
+        "records none there. Ignored when 'fields' is given."
     ),
   fields: z
     .array(z.string().trim().min(1))
@@ -2580,7 +2624,7 @@ const outputParams = {
     .optional()
     .describe(
       "Only these properties, any names (e.g. ['volume','pages','DOI','numChildren']). Matched per item " +
-        "against what that item actually has: computed names (creators by role, tags, addedBy), then Zotero's " +
+        "against what that item actually has: createdByUser (filled in for My Library), then Zotero's " +
         "data fields, then its meta properties (e.g. numChildren, parsedDate, creatorSummary). Per item: the " +
         "value, null if present but empty, 'notInType' if the item has no such property. Names found in none " +
         "of the items are reported in 'notes'. list_item_fields shows Zotero's field names."
@@ -2599,10 +2643,13 @@ const server = new McpServer({ name: "zotero-annotations", version: "2.0.0" });
 // (which is undocumented and can change with any SDK update).
 const toolSchemas = {};
 
-// Registers an MCP tool and remembers its input schema (for tests).
+// Registers an MCP tool and remembers its input schema (for tests). The
+// handler runs in a source context (source.js): every read it makes, and
+// every job it starts, asks that context which API to use. For now the
+// configured mode; the hybrid mode will choose here, once per call.
 function defineTool(name, config, handler) {
   toolSchemas[name] = config.inputSchema;
-  return server.registerTool(name, config, handler);
+  return server.registerTool(name, config, (...args) => sources.run(sources.configured, () => handler(...args)));
 }
 
 defineTool(
@@ -2619,7 +2666,7 @@ defineTool(
   },
   async () => {
     const libs = await getAccessibleLibraries();
-    const out = { mode: USE_LOCAL ? "local" : "web", libraries: libs.map(libraryRef) };
+    const out = { mode: sources.current().kind, libraries: libs.map(libraryRef) };
     return jsonResult(out);
   }
 );
@@ -2802,8 +2849,8 @@ defineTool(
     title: "Get item metadata",
     description:
       "Get the metadata of one Zotero item. Default detail 'all': every non-empty field " +
-      "Zotero stores for it (volume, pages, publisher, ISSN, extra, …), creators by role, " +
-      "tags, collections, relations, added/modified and child count. Or 'summary', or " +
+      "Zotero stores for it (volume, pages, publisher, ISSN, extra, …, creators, tags, " +
+      "collections, relations, dateAdded/dateModified) as 'data', and its 'meta'. Or 'summary', or " +
       "only chosen 'fields'. By default checks every accessible library until it finds " +
       "the item; pass library_id to skip straight to one library. Returns JSON: {item}.",
     inputSchema: {
@@ -3033,9 +3080,10 @@ defineTool(
       "then fetches all of them, 100 per request. If Zotero doesn't report a count, it fetches " +
       "at most max_annotations (default 500) and asks whether to continue if more may exist. " +
       "Returns JSON: {library, attachmentKey, status, notes, annotations}. Each annotation has " +
-      "key, type, 'page' (how to cite it: 'p. 345' / 'p. iv' / 'p. A-3' from Zotero's page label, or 'pos. N' — " +
+      "key, annotationType, 'page' (how to cite it: 'p. 345' / 'p. iv' / 'p. A-3' from Zotero's page label, or 'pos. N' — " +
       "the N-th page of the file — where the label is no page number), 'link' (zotero:// link that opens " +
-      "the annotation; copy 'page' and 'link' unchanged into a citation), color, text, comment, tags, dateAdded — " +
+      "the annotation; copy 'page' and 'link' unchanged into a citation), annotationColor, annotationText, annotationComment, " +
+      "tags, dateAdded, createdByUser (Zotero's names) — " +
       "absent values are left out. Annotations are in document order. Read 'notes' first: " +
       "they say whether the list is complete and, if not, how to continue.",
     inputSchema: {
@@ -3565,11 +3613,12 @@ if (isMainModule) {
   await server.connect(transport);
   // stderr only: stdout carries the MCP protocol. Never print the API key.
   console.error(
-    `[zotero-annotations] ready (${USE_LOCAL ? "local API " + BASE_URL : "Web API " + BASE_URL}); waiting for requests on stdio`
+    `[zotero-annotations] ready (${sources.configured.local ? "local API " : "Web API "}${sources.configured.base}); waiting for requests on stdio`
   );
 }
 
 export {
+  sources,
   buildApiError,
   buildNetworkError,
   isNetworkError,

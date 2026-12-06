@@ -29,14 +29,25 @@ An overview for review. Each decision is explained in full where the code makes 
 
 | Decision | Where | Why (short) | Alternatives considered |
 |---|---|---|---|
+| The source is chosen per tool call (and job) and held in an `AsyncLocalStorage` context that `defineTool` sets; the low-level reads ask `forKind(kind)`; base URLs and the key header only in `source.js` | `source.js` (`createSources`), `defineTool`, `singleFetch`, `trashOf`, `fetchAttachmentFile`, `schemaFetch`, `getAccessibleLibraries` | one place for the decision, signatures unchanged; prepares the hybrid mode (Uwe, 2026-12-06: option B) | a parameter through ~35 helpers; module constants (one source per process) |
+| Reads ask for a data kind (`items`, `fulltext`, `file`, `schema`, `libraries`); for now every kind uses the configured mode | `source.js` (`KINDS`, `forKind`) | the hybrid mode decides per kind (libraries always Web, items local once verified) | one source per call for every read |
+| Trash cache and library list kept per source | `trashCache` (key `<base> <library>`), `librariesPromises` | local versions are no Web versions (a wrong 304 would keep a wrong trash); the user library id differs (`0` locally) | one shared cache |
 | One trash rule for every tool: item, its parent or an annotation's attachment's parent in the trash → left out of listings; children of a trashed item empty with a note; lookups by key answer with a note; no counts | "The trash" block, `trashOf`, `trashReason`, `withoutTrash`, `trashNote` | the local API hides children of trashed items, the Web API doesn't (627 notes, 10 attachments) | document the difference; only for the jobs |
 | Trash keys from `/items/trash?format=keys`, cached, `304` while unchanged | `trashOf` | one small request per tool call | full trash listing every call |
 | Child counts corrected in Web mode from the trash's attachments and notes | `trashOf` ("Decision (child counts)"), `correctChildCount` | the Web API counts children trashed on their own; one request (8 items) | per-item `/children` with `includeTrashed`; parents of all trash keys (~14 requests); document only |
+| Tags sorted by code point | `sameMeta` (`byCodePoint`) | the Web API's order; the local API keeps the order they were added (Uwe, 2026-12-06) | sort only locally; locale sort |
 | `numChildren` removed from child items | `sameMeta` | local gives 0, Web none | — |
 | Local mode lists the groups (`/users/0/groups`) | `getAccessibleLibraries` | same libraries in both modes | a single fixed local library |
 | Form feeds in full text become spaces | `resolveFullText` | Web gives spaces | — |
 | Creator types: primary first, others by name | `list_item_fields` | the Web API's order | — |
-| Not evened out: `addedBy` (no `createdByUser` locally), the user library's id (`0` vs the key owner's id), `mode` | README | the data isn't there / by design | — |
+| Not evened out: `createdByUser` (none locally), the user library's id (`0` vs the key owner's id), `mode` | README | the data isn't there / by design | — |
+
+## Answers (`index.js`)
+
+| Decision | Where | Why (short) | Alternatives considered |
+|---|---|---|---|
+| Item and annotation answers use Zotero's names, values and places (`creators`, `tags` as Zotero gives them; `publicationTitle`/`bookTitle`…; `meta.createdByUser`; `annotationType`…; `data`/`meta` with detail `all`); a shortened value gets a name that says so (`abstractExcerpt`); `version` left out | `DATA_KEYS_NOT_SHOWN`, `itemSummaryJson`, `itemAllJson`, `annotationJson` | one vocabulary with Zotero and `list_item_fields`; the own names meant different things (`tags` with or without automatic ones); grouping creators by role came from an MCP bug and dropped first/last name and order (Uwe, 2026-12-06) | own names, documented; Zotero names with reshaped values |
+| Full text: only a 404 means "no index" / "not found"; any other failure is thrown | `resolveFullText`, `fetchAcrossLibraries` (404 status on "not in any library") | a server or network error was reported as "no index", or as "does not exist" | an "error" status in the result |
 
 ## Installer (`install.js`)
 
