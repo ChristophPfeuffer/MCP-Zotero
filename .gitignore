@@ -5,5 +5,7 @@ tools/pdf-probe/output/
 # macOS Finder metadata
 .DS_Store
 
-# Built Zotero plugin
-zotero-plugin/dist/
+# Built Zotero plugin: the .xpi is committed so it reaches other machines
+# via git; anything else in dist/ stays ignored.
+zotero-plugin/dist/*
+!zotero-plugin/dist/*.xpi

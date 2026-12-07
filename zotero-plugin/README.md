@@ -19,6 +19,10 @@ when the timeout was reached (the sync goes on), 409 when sync is not set up.
 
 ## Build and install (macOS and Windows, the same)
 
+The built `.xpi` is committed (`zotero-plugin/dist/`), so a fresh clone can
+install it without building. After changing a plugin file or the version in
+`manifest.json`, rebuild and commit the new `.xpi` (and remove the old one).
+
 1. `node tools/build-zotero-plugin.mjs` → `zotero-plugin/dist/mcp-zotero-sync-<version>.xpi`
 2. Zotero → Tools (Werkzeuge) → Plugins → gear menu → "Install Plugin From
    File…" (Plugin aus Datei installieren…) → choose the `.xpi`.
