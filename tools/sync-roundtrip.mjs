@@ -3,7 +3,7 @@
 // libraryVersion and local API content), and a change made locally must be
 // listed by the plugin as unsynced until Zotero's auto-sync uploads it.
 //
-//   node tools/test-sync-plugin.mjs [attachmentKey]    (default 7DUXQN5N)
+//   node tools/sync-roundtrip.mjs [attachmentKey]    (default 7DUXQN5N)
 //
 // WRITES to DarTwin (groups/6606399): one test collection, one test note,
 // one test highlight annotation on the PDF attachment given — all deleted

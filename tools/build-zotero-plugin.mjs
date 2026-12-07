@@ -72,13 +72,28 @@ export function zip(entries) {
   return Buffer.concat([...locals, ...centrals, end]);
 }
 
+// A plugin file as it goes into the .xpi: line endings normalized to LF.
+// Decision: normalize. Why: git checks the files out with CRLF on Windows
+//   (.gitattributes: text=auto); without this the same commit gives a
+//   different .xpi on Windows and macOS, and the installer's "is the
+//   committed .xpi current?" check would warn on one of them.
+export function pluginFile(name) {
+  return Buffer.from(readFileSync(join(PLUGIN_DIR, name), "utf8").replace(/\r\n/g, "\n"), "utf8");
+}
+
+// The .xpi in memory: {version, name, data}. name is the file name in dist/.
+export function xpiData() {
+  const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, "manifest.json"), "utf8"));
+  const entries = PLUGIN_FILES.map((name) => ({ name, data: pluginFile(name) }));
+  return { version: manifest.version, name: `mcp-zotero-sync-${manifest.version}.xpi`, data: zip(entries) };
+}
+
 // Builds the .xpi into outDir (default zotero-plugin/dist) and returns its path.
 export function buildXpi(outDir = join(PLUGIN_DIR, "dist")) {
-  const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, "manifest.json"), "utf8"));
-  const entries = PLUGIN_FILES.map((name) => ({ name, data: readFileSync(join(PLUGIN_DIR, name)) }));
+  const { name, data } = xpiData();
   mkdirSync(outDir, { recursive: true });
-  const file = join(outDir, `mcp-zotero-sync-${manifest.version}.xpi`);
-  writeFileSync(file, zip(entries));
+  const file = join(outDir, name);
+  writeFileSync(file, data);
   return file;
 }
 

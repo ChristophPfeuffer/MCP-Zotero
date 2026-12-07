@@ -22,7 +22,7 @@ has to change. Nothing of it is implemented yet.
 
 The files of 2026-12-05 are **uncommitted** on the Mac mini (Christoph
 commits): `zotero-plugin/`, `tools/build-zotero-plugin.mjs`,
-`tools/check-sync-state.mjs`, `tools/test-sync-plugin.mjs`,
+`tools/check-sync-state.mjs`, `tools/sync-roundtrip.mjs`,
 `zotero-plugin_test.js`, `docs/design-local-web-sync.md`,
 `docs/handoff-windows-sync-plugin.md`, this file. If they are missing in
 your checkout: stop and ask Uwe.

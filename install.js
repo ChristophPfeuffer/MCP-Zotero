@@ -7,6 +7,9 @@
 // and you're only asked when something would change):
 //   1. Checks in this repo: dependencies (npm ci) and the test suite. Stops on
 //      failure — nothing is installed from a repo that fails its own tests.
+//      Then the Zotero plugin (zotero-plugin/): is the committed .xpi current,
+//      is the plugin installed in Zotero and up to date. Only reports, never
+//      stops: the MCP runs without the plugin.
 //   2. Install to %LOCALAPPDATA%\zotero-mcp (macOS: ~/Library/Application
 //      Support/zotero-mcp): index.js, package.json, package-lock.json, then
 //      `npm ci --omit=dev` there when the dependencies changed. The repo is
@@ -34,6 +37,7 @@ import { availableParallelism, homedir, totalmem } from "node:os";
 import { spawnSync } from "node:child_process";
 import { codeHash, CODE_FILES } from "./zotero-write.js";
 import { physicalCores } from "./jobs.js";
+import { xpiData, PLUGIN_DIR } from "./tools/build-zotero-plugin.mjs";
 
 const { out } = lib;
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -187,6 +191,79 @@ export function defaultDataDir(home = homedir(), exists = existsSync) {
 }
 
 // ---------------------------------------------------------------------------
+// Zotero plugin check (zotero-plugin/). Never stops the installer: the MCP
+// runs without the plugin (Web API; local reads in the hybrid mode need the
+// plugin and fall back to the Web API without it).
+// ---------------------------------------------------------------------------
+
+export const PLUGIN_STATE_URL = "http://127.0.0.1:23119/mcp-zotero/sync-state?library=users/0";
+
+// -1, 0 or 1 for dotted versions ("0.2.0" vs "0.10.1"); missing parts are 0.
+export function compareVersions(a, b) {
+  const pa = String(a).split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = String(b).split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
+// The installed plugin vs the repo's, from the local server's answer.
+// reply: {status, body} (body parsed JSON or null) or {error} when Zotero
+// didn't answer. Returns {level: "ok"|"warn"|"info", text, install}; install
+// = the install hint should follow.
+export function pluginStatus(reply, repoVersion) {
+  if (!reply || reply.error) return { level: "info", text: "Zotero plugin not checked — Zotero is not running (start Zotero and re-run to check).", install: false };
+  const body = reply.body || {};
+  if (reply.status === 404) return { level: "warn", text: `Zotero plugin not installed (the repo has ${repoVersion}). The MCP works without it (Web API).`, install: true };
+  if (reply.status === 501) {
+    const missing = Array.isArray(body.missing) ? body.missing.join(", ") : "?";
+    return { level: "warn", text: `Zotero plugin ${body.plugin || "?"} is installed but doesn't work with Zotero ${body.zotero || "?"} (missing: ${missing}).`, install: false };
+  }
+  const installed = body.plugin;
+  if (reply.status !== 200 || !installed) return { level: "warn", text: `Zotero plugin: unexpected answer (HTTP ${reply.status}) — check it with node tools/check-sync-state.mjs.`, install: false };
+  const c = compareVersions(installed, repoVersion);
+  if (c < 0) return { level: "warn", text: `Zotero plugin outdated: ${installed} installed, the repo has ${repoVersion}.`, install: true };
+  if (c > 0) return { level: "warn", text: `Zotero plugin ${installed} installed is newer than the repo's ${repoVersion} — is this repo up to date (git pull)?`, install: false };
+  return { level: "ok", text: `Zotero plugin ${installed} installed (current).`, install: false };
+}
+
+// The committed .xpi vs a fresh build of zotero-plugin/ (the build is
+// reproducible). Returns null when current, else the warning.
+export function xpiStatus(fresh, committed) {
+  if (!committed) return `zotero-plugin/dist/${fresh.name} is missing — build it (node tools/build-zotero-plugin.mjs) and commit it.`;
+  if (!fresh.data.equals(committed)) return `zotero-plugin/dist/${fresh.name} doesn't match zotero-plugin/ — rebuild it (node tools/build-zotero-plugin.mjs) and commit it.`;
+  return null;
+}
+
+// Asks Zotero's local server; {status, body} or {error}. Read only.
+async function askPlugin(fetchImpl = fetch, timeoutMs = 3000) {
+  try {
+    const r = await fetchImpl(PLUGIN_STATE_URL, { signal: AbortSignal.timeout(timeoutMs) });
+    let body = null;
+    try {
+      body = await r.json();
+    } catch {
+      // 404 from Zotero's server is plain text
+    }
+    return { status: r.status, body };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+async function checkPlugin() {
+  const fresh = xpiData();
+  const xpiFile = join(PLUGIN_DIR, "dist", fresh.name);
+  const stale = xpiStatus(fresh, existsSync(xpiFile) ? readFileSync(xpiFile) : null);
+  if (stale) out.warn(stale);
+  const status = pluginStatus(await askPlugin(), fresh.version);
+  (status.level === "ok" ? out.ok : status.level === "warn" ? out.warn : out.debug)(status.text);
+  if (status.install) out.debug(`To install: Zotero → Tools → Plugins → gear menu → "Install Plugin From File…" → ${xpiFile}`);
+}
+
+// ---------------------------------------------------------------------------
 // Steps
 // ---------------------------------------------------------------------------
 
@@ -309,6 +386,7 @@ export async function main() {
   const changeSettings = process.argv.includes("--change-settings");
   if (!existsSync(join(HERE, "index.js"))) out.fail(`index.js not found next to this script (in ${HERE}).`);
   runChecks();
+  await checkPlugin();
 
   const prompter = lib.createPrompter();
   try {

@@ -255,7 +255,7 @@ test("build: the .xpi holds the plugin files, unchanged", () => {
       at += 30 + nameLen + size;
     }
     assert.deepEqual(Object.keys(found), PLUGIN_FILES);
-    for (const name of PLUGIN_FILES) assert.deepEqual(found[name], readFileSync(join(PLUGIN_DIR, name)));
+    for (const name of PLUGIN_FILES) assert.equal(found[name].toString("utf8"), readFileSync(join(PLUGIN_DIR, name), "utf8").replace(/\r\n/g, "\n"));
     assert.equal(manifest.applications.zotero.id, "mcp-zotero-sync@mcp-zotero");
   } finally {
     rmSync(dir, { recursive: true, force: true });

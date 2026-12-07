@@ -20,7 +20,7 @@ there (Christoph commits). Check that the Windows checkout
 (`C:\Users\chris\GitHub\MCP-Zotero`) has them: `zotero-plugin\`
 (`manifest.json`, `bootstrap.js`, `sync-state.js`, `README.md`),
 `tools\build-zotero-plugin.mjs`, `tools\check-sync-state.mjs`,
-`tools\test-sync-plugin.mjs`, `zotero-plugin_test.js`,
+`tools\sync-roundtrip.mjs`, `zotero-plugin_test.js`,
 `docs\design-local-web-sync.md`. If they are missing: stop and ask Uwe;
 don't copy files by hand without his OK.
 
@@ -48,7 +48,7 @@ don't copy files by hand without his OK.
    Then `node tools\check-sync-state.mjs --sync` (triggers Zotero's sync;
    Mac: 200 in 0.5–0.9 s, `ok: true`).
 6. **Round trip, writes to DarTwin** (only with Uwe's go-ahead; he must
-   click "Allow" once in Zotero): `node tools\test-sync-plugin.mjs`.
+   click "Allow" once in Zotero): `node tools\sync-roundtrip.mjs`.
    Creates a test collection, a test note and a test annotation on
    `7DUXQN5N`, changes them on the Web and locally, deletes everything at
    the end (also after an error). Needs the API key with write access to

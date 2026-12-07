@@ -23,7 +23,7 @@ Changed: `index.js`, `index_test.js`, `README.md`, `docs/design-decisions.md`,
 `install.js`, `zotero-write.js`, `tools/compare-local-web.mjs`, `.gitignore`.
 New: `source.js`, `source_test.js`, this file — plus the files of 2026-12-05
 (`zotero-plugin/`, `tools/build-zotero-plugin.mjs`, `tools/check-sync-state.mjs`,
-`tools/test-sync-plugin.mjs`, `zotero-plugin_test.js`, `docs/design-local-web-sync.md`,
+`tools/sync-roundtrip.mjs`, `zotero-plugin_test.js`, `docs/design-local-web-sync.md`,
 `docs/handoff-windows-sync-plugin.md`, `docs/handoff-mcp-local-web-auto.md`).
 
 Tests: 427 pass with
@@ -32,12 +32,14 @@ Tests: 427 pass with
 node --test index_test.js files_test.js document_test.js assess_test.js zotero-write_test.js zotero-plugin_test.js install_test.js source_test.js installer/*.test.cjs
 ```
 
-**Caution with `npm test`:** `node --test` also picks up
-`tools/test-sync-plugin.mjs`. Uwe wants it to stay there (the plugin is to be
-checked with the tool), but with Zotero running and the plugin installed it
-**writes to DarTwin** (a test collection, note and annotation, deleted at the
-end; on 2026-12-06 it ran twice this way and cleaned up). Without Zotero it
-fails. Run it only when Uwe wants it.
+`tools/sync-roundtrip.mjs` (the plugin round trip) stays in `tools/` but is
+not a unit test: its name doesn't match `node --test`'s patterns, so `npm
+test` and the installer don't run it. With Zotero running and the plugin
+installed it **writes to DarTwin** (a test collection, note and annotation,
+deleted at the end) and waits for an "Allow" click in Zotero. Run it only
+when Uwe wants it. The installer checks the plugin read-only instead
+(`checkPlugin` in `install.js`: committed `.xpi` current, plugin installed
+and up to date; reports only, never stops).
 
 ## Done
 
@@ -102,7 +104,7 @@ now compare two 404s; the script needs new keys for trashed items.
 | Result field | Uwe wants provenance in the existing name `source`, not a new field: `source: {zotero: "local"|"web"}`, plus `reason` only when `hybrid` fell back to the Web API; no `webVersion` (a job keeps its checked version in its job file). `source` on items is now free (step 1). Not built yet; confirm the exact shape with Uwe in step 3, including documents, whose head has `source: "file-pdf"|"file-html"|"zotero-index"` today (proposal: `source.text`) |
 | Timeouts | measured maximum × 2.5: sync trigger 5 s, `sync-state` ≈ 65 ms, Web version request ≈ 3.8 s; then Web API |
 | Check cache | a positive check (plugin: nothing pending; Web: 304 for `libraryVersion`) is kept 30 s in memory, per library |
-| Installer | must check whether the plugin answers and print an install hint otherwise |
+| Installer | checks read-only whether the plugin answers and is up to date, prints an install hint otherwise; never stops (done) |
 | Full text | may be read locally in `hybrid`: a Web full-text upload raises the library version (full-text versions are in the library's sequence, e.g. TJW75D5N: full text 13195, item 13194), so the 304 check sees it; local is never behind ("if it is online, it is local too") |
 | Files | local storage when its MD5 equals the metadata's `md5` (already so in `assessmentFile`) |
 | Writes | always Web API |
@@ -128,7 +130,7 @@ now compare two 404s; the script needs new keys for trashed items.
    trashed item could not be re-checked (trash now empty). If not, such
    lookups go to the Web API.
 7. Result field `source` (see Decisions), README section, `design-decisions.md`
-   rows, installer plugin check.
+   rows.
 8. Tests with the fake fetch (cases in the old handoff §5), then measure
    `hybrid` vs `web` on the Mac mini; Windows.
 

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { rememberedLocations, oldLocation, existingSettings, buildEntry, needsTargetInstall, lockOutOfSync, chooseSettings, defaultConcurrency, automaticConcurrency, chooseConcurrency, buildRecord, defaultDataDir } from "./install.js";
+import { rememberedLocations, oldLocation, existingSettings, buildEntry, needsTargetInstall, lockOutOfSync, chooseSettings, defaultConcurrency, automaticConcurrency, chooseConcurrency, buildRecord, defaultDataDir, compareVersions, pluginStatus, xpiStatus } from "./install.js";
 
 test("rememberedLocations: found via the entry's index.js folder + our install.json marker", () => {
   const dir = mkdtempSync(join(tmpdir(), "zot-inst-"));
@@ -154,4 +154,37 @@ test("buildRecord: the commit and code of the installed build; program files wit
 test("defaultDataDir: ~/Zotero when it has a storage folder, else none", () => {
   assert.equal(defaultDataDir("/home/u", (p) => p === join("/home/u", "Zotero", "storage")), join("/home/u", "Zotero"));
   assert.equal(defaultDataDir("/home/u", () => false), null);
+});
+
+test("compareVersions: numeric per part, missing parts are 0", () => {
+  assert.equal(compareVersions("0.2.0", "0.2.0"), 0);
+  assert.equal(compareVersions("0.2", "0.2.0"), 0);
+  assert.equal(compareVersions("0.2.0", "0.10.0"), -1);
+  assert.equal(compareVersions("1.0.0", "0.9.9"), 1);
+});
+
+test("pluginStatus: current, outdated, newer, not installed, Zotero not running — never fatal", () => {
+  assert.deepEqual(pluginStatus({ status: 200, body: { plugin: "0.2.0" } }, "0.2.0"), { level: "ok", text: "Zotero plugin 0.2.0 installed (current).", install: false });
+  const old = pluginStatus({ status: 200, body: { plugin: "0.1.0" } }, "0.2.0");
+  assert.equal(old.level, "warn");
+  assert.equal(old.install, true);
+  assert.match(old.text, /outdated: 0\.1\.0 installed, the repo has 0\.2\.0/);
+  const newer = pluginStatus({ status: 200, body: { plugin: "0.3.0" } }, "0.2.0");
+  assert.equal(newer.install, false);
+  assert.match(newer.text, /git pull/);
+  const missing = pluginStatus({ status: 404, body: null }, "0.2.0");
+  assert.equal(missing.level, "warn");
+  assert.equal(missing.install, true);
+  assert.match(missing.text, /not installed.*works without it/);
+  assert.deepEqual(pluginStatus({ error: "fetch failed" }, "0.2.0").level, "info");
+  const broken = pluginStatus({ status: 501, body: { plugin: "0.2.0", zotero: "11.0", missing: ["Zotero.Sync.Runner.sync"] } }, "0.2.0");
+  assert.match(broken.text, /doesn't work with Zotero 11\.0 \(missing: Zotero\.Sync\.Runner\.sync\)/);
+  assert.equal(pluginStatus({ status: 500, body: null }, "0.2.0").level, "warn");
+});
+
+test("xpiStatus: null when the committed .xpi equals a fresh build, else what to do", () => {
+  const fresh = { name: "mcp-zotero-sync-0.2.0.xpi", data: Buffer.from("abc") };
+  assert.equal(xpiStatus(fresh, Buffer.from("abc")), null);
+  assert.match(xpiStatus(fresh, Buffer.from("abd")), /doesn't match.*rebuild/);
+  assert.match(xpiStatus(fresh, null), /is missing/);
 });

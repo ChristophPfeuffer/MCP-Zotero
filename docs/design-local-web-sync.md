@@ -256,7 +256,7 @@ note and highlight annotation on 7DUXQN5N, all deleted at the end):
 
 So membership changes and annotations are item changes like any other:
 the plugin's `unsynced.item` covers them, no separate check needed.
-`tools/test-sync-plugin.mjs` repeats all of this in one run (one "Allow"
+`tools/sync-roundtrip.mjs` repeats all of this in one run (one "Allow"
 click in Zotero for the local write); on the Mac mini all 7 steps PASS
 (Web → local 5.0–6.1 s, local → Web 3.7 s).
 Windows: `docs/handoff-windows-sync-plugin.md`.
@@ -298,7 +298,7 @@ writes through the Web API, which fits "Web API as main source".
 
 1. ~~Plugin skeleton with `GET /mcp-zotero/sync-state`~~ — done, Mac mini.
 2. ~~Write tests (tag, note, collection, annotation, both directions)~~ —
-   done, Mac mini; `tools/test-sync-plugin.mjs` all PASS.
+   done, Mac mini; `tools/sync-roundtrip.mjs` all PASS.
 3. Windows run (handoff).
 4. ~~`POST /mcp-zotero/sync`~~ — done, plugin 0.2.0, measured.
 5. MCP side (`auto`) for the bulk tools first (assessment preparing,

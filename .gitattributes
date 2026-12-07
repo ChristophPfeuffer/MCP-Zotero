@@ -5,3 +5,6 @@
 # macOS shell scripts need LF (bash fails on \r).
 *.cmd text eol=crlf
 *.command text eol=lf
+
+# Built Zotero plugin (zip): never touch line endings.
+*.xpi binary
