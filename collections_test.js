@@ -107,7 +107,7 @@ test("resolveLibrary: a name (case-insensitive) gives the library; a numeric ID 
   assert.deepEqual(await mod.resolveLibrary(undefined, "dartwin"), { type: "groups", id: "6606399", name: "DarTwin" });
   assert.deepEqual(await mod.resolveLibrary(undefined, " My Library "), { type: "users", id: "1", name: "My Library" });
   const before = api.calls.length;
-  assert.deepEqual(await mod.resolveLibrary("group", "6606399"), { type: "groups", id: "6606399", name: null });
+  assert.deepEqual(await mod.resolveLibrary("group", "6606399"), { type: "groups", id: "6606399", name: "DarTwin" }, "the name known from the listing above");
   assert.equal(api.calls.length, before);
 });
 
@@ -296,4 +296,46 @@ test("assessmentAttachments: several collection keys are each listed", async () 
   await mod.assessmentAttachments({ library: { type: "group", id: "6606399" }, collection: ["RJKU0001", "PAPR0001"] });
   assert.ok(api.calls.some((x) => x.startsWith("/groups/6606399/collections/RJKU0001/items/top")));
   assert.ok(api.calls.some((x) => x.startsWith("/groups/6606399/collections/PAPR0001/items/top")));
+});
+
+test("fetchAcrossLibraries: a library pinned by name carries its name; by numeric ID with type: no request, and the name once the libraries were listed", async () => {
+  const mod = await freshImport(WEB);
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const u = new URL(url);
+    calls.push(u.pathname);
+    const res = (body) => ({ ok: true, status: 200, statusText: "", headers: { get: () => null }, text: async () => JSON.stringify(body), json: async () => body });
+    if (u.pathname.startsWith("/keys/")) return res({ userID: 1 });
+    if (u.pathname === "/users/1/groups") return res([{ id: 6606399, data: { name: "DarTwin" } }]);
+    if (u.pathname === "/groups/6606399/items/K1") return res({ key: "K1", data: { key: "K1" } });
+    throw new Error(`unexpected ${url}`);
+  };
+  const first = await mod.fetchAcrossLibraries("/items/K1?format=json", "group", "6606399");
+  assert.deepEqual(first.library, { type: "groups", id: "6606399" }, "nothing listed yet, no request for the name");
+  assert.deepEqual(calls, ["/groups/6606399/items/K1"]);
+  const byName = await mod.fetchAcrossLibraries("/items/K1?format=json", undefined, "DarTwin");
+  assert.deepEqual(byName.library, { type: "groups", id: "6606399", name: "DarTwin" });
+  calls.length = 0;
+  const byId = await mod.fetchAcrossLibraries("/items/K1?format=json", "group", "6606399");
+  assert.deepEqual(byId.library, { type: "groups", id: "6606399", name: "DarTwin" });
+  assert.deepEqual(calls, ["/groups/6606399/items/K1"], "still one request");
+});
+
+test("audit_index_coverage with collection: '1 collection', not '1 collections'", async () => {
+  const mod = await freshImport(WEB);
+  const api = fakeApi();
+  globalThis.fetch = async (url) => {
+    const u = new URL(url);
+    const res = (body) => ({ ok: true, status: 200, statusText: "", headers: { get: () => null }, text: async () => JSON.stringify(body), json: async () => body });
+    if (u.pathname === "/groups/6606399/items/top") return res([it("ITEM0004", "Deep paper")]);
+    if (u.pathname === "/groups/6606399/items" && u.searchParams.get("itemType") === "attachment") return res([]);
+    return api.fetchFn(url);
+  };
+  const c = await mcpClient(mod);
+  try {
+    assert.match(await c.call("audit_index_coverage", { collection: "DEEP0001" }), /with its subcollections \(1 collection\),/);
+    assert.match(await c.call("audit_index_coverage", { collection: "Resources JKU" }), /with its subcollections \(3 collections\),/);
+  } finally {
+    await c.close();
+  }
 });

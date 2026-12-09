@@ -497,6 +497,15 @@ function getKeyOwner() {
   return keyOwner;
 }
 
+// Names of the libraries seen in a library listing, by "<type>/<id>" — so a
+// library pinned by its numeric ID is answered with its name without a
+// request (resolveLibrary) once any call has listed the libraries.
+const knownLibraryNames = new Map();
+function rememberLibraries(libs) {
+  for (const l of libs) if (l && l.name) knownLibraryNames.set(`${l.type}/${l.id}`, l.name);
+  return libs;
+}
+
 // The libraries the MCP can read: [{type: "users"|"groups", id, name}] —
 // the user library first, then every group. Asked once per process (the
 // in-flight promise is shared; a failure is not cached).
@@ -525,7 +534,7 @@ async function getAccessibleLibraries() {
       });
       librariesPromises.set(src.base, cachedLibrariesPromise);
     }
-    return cachedLibrariesPromise;
+    return cachedLibrariesPromise.then(rememberLibraries);
   }
   // Cache the in-flight promise, not just the resolved value — if two tool
   // calls race on the very first invocation, both await the same request
@@ -553,7 +562,7 @@ async function getAccessibleLibraries() {
     });
     librariesPromises.set(src.base, cachedLibrariesPromise);
   }
-  return cachedLibrariesPromise;
+  return cachedLibrariesPromise.then(rememberLibraries);
 }
 
 // If an explicit library_id is given without a type, figure out its type by
@@ -569,6 +578,9 @@ async function inferType(id) {
 // The library a library_id names: {type, id, name}. library_id is an ID or a
 // library's name as list_libraries gives it ("DarTwin", "My Library"),
 // case-insensitive; library_type narrows the candidates.
+// The name comes with it — for a numeric ID with library_type only once the
+// libraries were listed in this process (knownLibraryNames), as that case
+// makes no request.
 //   Decision: a numeric library_id is an ID and resolved exactly as before
 //     (with library_type: no request at all; without: the type from the
 //     library list, "groups" for an ID not in it — a group the key may read
@@ -584,7 +596,10 @@ async function inferType(id) {
 async function resolveLibrary(explicitType, explicitId) {
   const raw = String(explicitId).trim();
   const t = normalizeType(explicitType);
-  if (/^\d+$/.test(raw)) return { type: t || (await inferType(raw)), id: raw, name: null };
+  if (/^\d+$/.test(raw)) {
+    const type = t || (await inferType(raw));
+    return { type, id: raw, name: knownLibraryNames.get(`${type}/${raw}`) || null };
+  }
   const libs = await getAccessibleLibraries();
   const pool = t ? libs.filter((l) => l.type === t) : libs;
   const lower = raw.toLocaleLowerCase();
@@ -661,11 +676,12 @@ function validateLibraryParams(library_type, library_id) {
 async function fetchAcrossLibraries(path, explicitType, explicitId, { withTotal = false } = {}) {
   validateLibraryParams(explicitType, explicitId);
   if (explicitId) {
-    const { type, id: trimmedId } = await resolveLibrary(explicitType, explicitId);
+    const { type, id: trimmedId, name } = await resolveLibrary(explicitType, explicitId);
     const r = await singleFetch(type, trimmedId, path, { withTotal });
+    const library = { type, id: trimmedId, ...(name ? { name } : {}) };
     return withTotal
-      ? { data: r.data, total: r.total, totalRaw: r.totalRaw, library: { type, id: trimmedId } }
-      : { data: r, library: { type, id: trimmedId } };
+      ? { data: r.data, total: r.total, totalRaw: r.totalRaw, library }
+      : { data: r, library };
   }
 
   const libs = await getAccessibleLibraries();
@@ -3696,7 +3712,7 @@ defineTool(
       opts.scope = { library: scope.library, itemKeys: new Set(items.map((it) => it.key)) };
       head =
         `Scope: collection '${scope.collection.path}' (key ${scope.collection.key}, ${scope.library.name || `${scope.library.type}/${scope.library.id}`}), ` +
-        `${scope.includeSubcollections ? `with its subcollections (${scope.keys.length} collections)` : "without subcollections"}, ${items.length} top-level items.\n\n`;
+        `${scope.includeSubcollections ? `with its subcollections (${scope.keys.length} collection${scope.keys.length === 1 ? "" : "s"})` : "without subcollections"}, ${items.length} top-level items.\n\n`;
     }
     const completeness = await auditLibraryCompleteness(library_type, library_id, opts);
     return { content: [{ type: "text", text: head + formatCompletenessReport(completeness, opts) }] };
