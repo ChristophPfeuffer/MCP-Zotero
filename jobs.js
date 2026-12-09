@@ -596,7 +596,7 @@ function createJobManager({ dir, deps, concurrency = process.env.ZOTERO_CONCURRE
 
   // Starts a job and returns at once with its summary; listing the input and
   // the analysis fingerprint take seconds and run in the background too.
-  // input: {library: {type, id}, itemKeys?, collection?, tag?, all?}.
+  // input: {library: {type, id}, itemKeys?, collection? (a key or keys), tag?, all?}.
   // Options: dryRun (default true), concurrency (checked against the
   // machine's limit), recheck. Finished old job files are cleaned up first.
   async function start(input, { dryRun = true, concurrency: c, recheck = false } = {}) {

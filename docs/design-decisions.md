@@ -40,6 +40,9 @@ An overview for review. Each decision is explained in full where the code makes 
 | Local mode lists the groups (`/users/0/groups`) | `getAccessibleLibraries` | same libraries in both modes | a single fixed local library |
 | Form feeds in full text become spaces | `resolveFullText` | Web gives spaces | — |
 | Creator types: primary first, others by name | `list_item_fields` | the Web API's order | — |
+| Hybrid check: a library is verified when the plugin reports nothing pending (else Zotero syncs once and must then report nothing pending) and the Web API answers `304` to `If-Modified-Since-Version: <libraryVersion>` (else one sync and one more request); anything else → Web API with a reason | `sync-check.js` (`createSyncCheck`, `verify`) | the plugin's `libraryVersion` is the Web version of Zotero's last sync; full-text uploads raise it too; Web API stays the main source (Uwe, 2026-12-05) | comparing local object versions (not Web versions); reading `zotero.sqlite`; `items?since=` per task (later) |
+| Check timeouts fixed at measured maximum × 2.5 (state 65 ms, sync 5 s, Web 3.8 s); a 202 (sync still running) fails the check, no polling | `sync-check.js` (`TIMEOUTS`, `SYNC_GRACE_MS`) | a missing plugin or closed Zotero must cost little, a hanging check must not hold a tool call (Uwe, 2026-12-06) | `ZOTERO_SYNC_TIMEOUT` (120 s); polling `sync-state` |
+| A positive check is kept 30 s per library, a negative one not; parallel checks of one library share one run | `sync-check.js` (`CACHE_MS`, `check`) | several bulk calls in a row need one check; a negative result may turn positive once auto-sync is done (Uwe, 2026-12-06) | no cache; caching negative results |
 | Not evened out: `createdByUser` (none locally), the user library's id (`0` vs the key owner's id), `mode` | README | the data isn't there / by design | — |
 
 ## Answers (`index.js`)

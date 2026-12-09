@@ -150,7 +150,7 @@ as a background job inside the MCP (one unit per PDF attachment):
 ## Output (JSON)
 
 `search_items`, `list_items_by_added`, `item_metadata`, `get_children`,
-`get_annotations`, `list_libraries` and `list_item_fields` answer with one
+`get_annotations`, `list_libraries`, `list_collections` and `list_item_fields` answer with one
 compact JSON object. Keys are Zotero's technical field names (`publicationTitle`,
 `DOI`, …) — no translated labels. Hints and warnings are in `notes`, failures of
 single libraries in `errors`. Libraries are given as `{type, id, name?}`; the ID
@@ -372,6 +372,31 @@ Libraries: `pdfjs-dist` (Mozilla), `@napi-rs/canvas` (rendering; prebuilt
 binaries for Windows/macOS), `parse5`. They're loaded lazily — without them the
 server still runs and `item_fulltext` falls back to the index. Needs Node.js
 22.13+ (pdf.js).
+
+## Libraries and collections by name
+
+- **`library_id`** takes the library's ID or its name as `list_libraries` gives
+  it (`DarTwin`, `My Library`), case-insensitive. A numeric value is an ID and
+  is resolved as before (with `library_type`: no extra request). An unknown
+  name is refused with the accessible libraries; a name two libraries carry is
+  refused with both.
+- **`list_collections`** lists every collection with `key`, `name`,
+  `parentCollection`, `path` from the top (`Parent/Child`) and Zotero's counts
+  of direct items and subcollections; `query` filters by path. Collections in
+  the trash are left out.
+- **`collection`** in `search_items`, `list_items_by_added`,
+  `audit_index_coverage` and `assess_attachments` takes a key, a name or a
+  path, case-insensitive, looked for in the libraries in scope. A spec that
+  fits several collections is refused with every candidate (path, key,
+  library). **`include_subcollections`** (default `true`) adds the items of
+  the whole subtree, each item once.
+- `search_items` with `collection` needs no `query` (then: every item of the
+  collection); `limit` then counts all results together (default 100) and
+  `total` says how many there are. Answers name the collection used
+  (`collection: {library, key, name, path, includeSubcollections,
+  collectionsIncluded}`).
+- `item_metadata` adds `collectionPaths` (key, name, path) wherever it shows
+  the collection keys.
 
 ## Filtering by date added / added by
 

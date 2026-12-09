@@ -153,7 +153,7 @@ function parseMarker(html) {
 // endings are normalised: the same build gives the same hash on Windows and
 // macOS. Files that are missing are skipped (their names are hashed with the
 // content, so a missing file still changes the result).
-const CODE_FILES = ["index.js", "source.js", "document.js", "pdf-engine.js", "zotero-write.js", "analysis-fingerprint.js", "assess.js", "assess-worker.js", "jobs.js", "build-info.js", "package.json", "package-lock.json"];
+const CODE_FILES = ["index.js", "source.js", "sync-check.js", "document.js", "pdf-engine.js", "zotero-write.js", "analysis-fingerprint.js", "assess.js", "assess-worker.js", "jobs.js", "build-info.js", "package.json", "package-lock.json"];
 // See the comment above CODE_FILES.
 function codeHash(dir = dirname(fileURLToPath(import.meta.url)), files = CODE_FILES) {
   const h = createHash("sha1");

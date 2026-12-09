@@ -34,6 +34,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 const WEB_BASE = "https://api.zotero.org";
 const LOCAL_BASE = "http://127.0.0.1:23119/api";
+// The companion plugin's endpoints on the same local server (sync-check.js).
+const PLUGIN_BASE = "http://127.0.0.1:23119/mcp-zotero";
 
 // The data kinds a read can ask for.
 //   items      item data, listings, children, trash, collections
@@ -78,4 +80,4 @@ function createSources({ mode = "web", apiKey = "" } = {}) {
   return { mode, configured, current, forKind, run, headers };
 }
 
-export { createSources, readMode, isLocalUrl, KINDS, WEB, LOCAL, WEB_BASE, LOCAL_BASE };
+export { createSources, readMode, isLocalUrl, KINDS, WEB, LOCAL, WEB_BASE, LOCAL_BASE, PLUGIN_BASE };

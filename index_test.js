@@ -2560,6 +2560,7 @@ test("tools end to end: JSON answers from search_items, item_metadata, list_item
     if (p === "/users/1/items" || p === "/users/1/items/top") return res([]);
     if (p === "/groups/6606399/items" || p === "/groups/6606399/items/top") return res([item]);
     if (p === "/groups/6606399/items/K1") return res(item);
+    if (p === "/groups/6606399/collections") return res([{ key: "COL1", data: { key: "COL1", name: "Resources JKU", parentCollection: false }, meta: { numItems: 1, numCollections: 0 } }]);
     if (p === "/users/1/items/K1") return { ok: false, status: 404, statusText: "Not Found", text: async () => "", json: async () => ({}) };
     // children only where the item is (the real API answers 404 in another library)
     if (p === "/groups/6606399/items/K1/children") return res([{ key: "PDF1", data: { itemType: "attachment", title: "PDF", contentType: "application/pdf", parentItem: "K1" } }]);
@@ -2587,6 +2588,7 @@ test("tools end to end: JSON answers from search_items, item_metadata, list_item
     const all = await call("item_metadata", { item_key: "K1" });
     assert.equal(all.item.data.volume, "12", "item_metadata defaults to detail 'all'");
     assert.equal(all.item.meta.numChildren, 2);
+    assert.deepEqual(all.item.collectionPaths, [{ key: "COL1", name: "Resources JKU", path: "Resources JKU" }], "item_metadata names the collections");
 
     const only = await call("item_metadata", { item_key: "K1", fields: ["volume", "ISBN"] });
     assert.deepEqual(only.item.fields, { volume: "12" });

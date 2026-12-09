@@ -566,6 +566,37 @@ async function inferType(id) {
   return match ? match.type : "groups";
 }
 
+// The library a library_id names: {type, id, name}. library_id is an ID or a
+// library's name as list_libraries gives it ("DarTwin", "My Library"),
+// case-insensitive; library_type narrows the candidates.
+//   Decision: a numeric library_id is an ID and resolved exactly as before
+//     (with library_type: no request at all; without: the type from the
+//     library list, "groups" for an ID not in it — a group the key may read
+//     but that list_libraries does not show); anything else is a name: one
+//     accessible library must carry it, several are refused with the
+//     candidates, none with the accessible libraries listed.
+//   Why: the tools passed a name straight into the URL
+//     (/groups/DarTwin/items → HTTP 400 "Invalid group ID"); Uwe 2026-12-09:
+//     "wenn die bibliothek oder sammlung addressiert wird, muss es eine
+//     möglichkeit geben den namen aufzulösen".
+//   Alternatives: a separate library_name parameter — two parameters for one
+//     thing; prefix match — "Dar" would silently pick DarTwin.
+async function resolveLibrary(explicitType, explicitId) {
+  const raw = String(explicitId).trim();
+  const t = normalizeType(explicitType);
+  if (/^\d+$/.test(raw)) return { type: t || (await inferType(raw)), id: raw, name: null };
+  const libs = await getAccessibleLibraries();
+  const pool = t ? libs.filter((l) => l.type === t) : libs;
+  const lower = raw.toLocaleLowerCase();
+  const byName = pool.filter((l) => typeof l.name === "string" && l.name.toLocaleLowerCase() === lower);
+  if (byName.length === 1) return byName[0];
+  const listing = (list) => list.map((l) => `- ${l.name || "(no name)"} (${l.type === "users" ? "user" : "group"}, id ${l.id})`).join("\n");
+  if (byName.length > 1) {
+    throw new Error(`Library name '${raw}' is ambiguous — ${byName.length} accessible libraries carry it:\n${listing(byName)}\nPass the ID instead.`);
+  }
+  throw new Error(`No accessible library with the ID or name '${raw}'. Accessible libraries:\n${listing(libs)}\nPass one of these IDs or names (list_libraries).`);
+}
+
 // "user"/"group" (as the tools take it) → "users"/"groups" (URL form); anything else → null.
 function normalizeType(explicitType) {
   if (explicitType === "user") return "users";
@@ -630,8 +661,7 @@ function validateLibraryParams(library_type, library_id) {
 async function fetchAcrossLibraries(path, explicitType, explicitId, { withTotal = false } = {}) {
   validateLibraryParams(explicitType, explicitId);
   if (explicitId) {
-    const trimmedId = explicitId.trim();
-    const type = normalizeType(explicitType) || (await inferType(trimmedId));
+    const { type, id: trimmedId } = await resolveLibrary(explicitType, explicitId);
     const r = await singleFetch(type, trimmedId, path, { withTotal });
     return withTotal
       ? { data: r.data, total: r.total, totalRaw: r.totalRaw, library: { type, id: trimmedId } }
@@ -673,10 +703,10 @@ async function fetchAcrossLibraries(path, explicitType, explicitId, { withTotal 
 async function searchAcrossLibraries(queryString, explicitType, explicitId) {
   validateLibraryParams(explicitType, explicitId);
   if (explicitId) {
-    const trimmedId = explicitId.trim();
-    const type = normalizeType(explicitType) || (await inferType(trimmedId));
+    const lib = await resolveLibrary(explicitType, explicitId);
+    const { type, id: trimmedId } = lib;
     const { kept } = await withoutTrash(type, trimmedId, await singleFetch(type, trimmedId, `/items?${queryString}`));
-    return { items: kept.map((it) => ({ ...it, _library: { type, id: trimmedId, name: null } })), errors: [] };
+    return { items: kept.map((it) => ({ ...it, _library: { type, id: trimmedId, name: lib.name || null } })), errors: [] };
   }
 
   const libs = await getAccessibleLibraries();
@@ -785,11 +815,171 @@ async function fetchIndexableAttachments(type, id) {
 async function resolveTargetLibraries(explicitType, explicitId) {
   validateLibraryParams(explicitType, explicitId);
   if (explicitId) {
-    const trimmedId = explicitId.trim();
-    const type = normalizeType(explicitType) || (await inferType(trimmedId));
-    return [{ type, id: trimmedId, name: null }];
+    const lib = await resolveLibrary(explicitType, explicitId);
+    return [{ type: lib.type, id: lib.id, name: lib.name || null }];
   }
   return getAccessibleLibraries();
+}
+
+// ---------------------------------------------------------------------------
+// Collections: listing, resolving a key / name / path, and their items.
+//   Decision: a collection is named by its key, its name or its path from the
+//     top ("Parent/Child"), case-insensitive, in the libraries in scope; a
+//     spec that fits several collections is refused with the candidates (path,
+//     key, library); with include_subcollections (default true) the items of
+//     the whole subtree count, at every depth, each item once.
+//   Why: no tool could address a collection by name or list its items
+//     (Uwe 2026-12-09); subcollections included by default as Uwe decided the
+//     same day ("inkludiere die unterordner als standard").
+//   Alternatives: first match wins — a duplicate name would silently give the
+//     wrong items; only direct items (the Zotero API's own rule) — Uwe chose
+//     the subtree.
+// ---------------------------------------------------------------------------
+
+// Every collection of one library: [{key, name, parentCollection, path,
+// numItems, numCollections}], numItems/numCollections as Zotero counts them
+// (direct items / direct subcollections; null when Zotero gives none).
+// Collections in the trash (data.deleted) are left out.
+async function fetchCollections(lib) {
+  const pageSize = 100;
+  const raw = [];
+  for (let start = 0; ; start += pageSize) {
+    const page = await singleFetch(lib.type, lib.id, `/collections?format=json&limit=${pageSize}&start=${start}`);
+    if (!Array.isArray(page)) throw new Error(`Unexpected response from ${lib.type}/${lib.id}/collections: expected a JSON array.`);
+    raw.push(...page);
+    if (page.length < pageSize) break;
+  }
+  const list = raw
+    .filter((c) => c && c.key && !(c.data && c.data.deleted))
+    .map((c) => ({
+      key: c.key,
+      name: (c.data && c.data.name) || "",
+      parentCollection: (c.data && c.data.parentCollection) || null,
+      numItems: c.meta && typeof c.meta.numItems === "number" ? c.meta.numItems : null,
+      numCollections: c.meta && typeof c.meta.numCollections === "number" ? c.meta.numCollections : null,
+    }));
+  const byKey = new Map(list.map((c) => [c.key, c]));
+  const pathOf = (c, seen) => {
+    if (c.path !== undefined) return c.path;
+    const parent = c.parentCollection && byKey.get(c.parentCollection);
+    c.path = parent && !seen.has(parent.key) ? `${pathOf(parent, seen.add(c.key))}/${c.name}` : c.name;
+    return c.path;
+  };
+  for (const c of list) pathOf(c, new Set());
+  return list.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+// The keys of a collection and of all its subcollections, at every depth
+// (the collection itself first).
+function collectionSubtree(collections, rootKey) {
+  const children = new Map();
+  for (const c of collections) {
+    if (!c.parentCollection) continue;
+    if (!children.has(c.parentCollection)) children.set(c.parentCollection, []);
+    children.get(c.parentCollection).push(c.key);
+  }
+  const out = [];
+  const seen = new Set();
+  const queue = [rootKey];
+  while (queue.length) {
+    const k = queue.shift();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(k);
+    queue.push(...(children.get(k) || []));
+  }
+  return out;
+}
+
+// "A / B" and "a/b" name the same path.
+function normalizeCollectionPath(s) {
+  return String(s).split("/").map((p) => p.trim().toLocaleLowerCase()).join("/");
+}
+
+// The one collection a spec names in the libraries in scope:
+// {library, collection, collections (all of that library), keys (the
+// collection, plus its subtree with includeSubcollections)}. Throws, with the
+// candidates, when none or several fit.
+async function resolveCollection(spec, { includeSubcollections = true, library_type, library_id } = {}) {
+  const want = requireNonBlank(spec, "collection");
+  const libs = await resolveTargetLibraries(library_type, library_id);
+  const wantPath = normalizeCollectionPath(want);
+  const matches = [];
+  const errors = [];
+  const perLib = new Map();
+  for (const lib of libs) {
+    let cols;
+    try {
+      cols = await fetchCollections(lib);
+    } catch (e) {
+      if (library_id) throw e;
+      errors.push(`${lib.name || `${lib.type}/${lib.id}`}: ${e.zoteroMessage ? `HTTP ${e.status} — "${e.zoteroMessage}"` : e.message.split("\n")[0]}`);
+      continue;
+    }
+    perLib.set(lib, cols);
+    for (const c of cols) {
+      if (c.key === want || normalizeCollectionPath(c.path) === wantPath || c.name.toLocaleLowerCase() === want.toLocaleLowerCase()) {
+        matches.push({ library: lib, collection: c });
+      }
+    }
+  }
+  const libLabel = (l) => l.name || `${l.type === "users" ? "user" : "group"} ${l.id}`;
+  const failed = errors.length ? `\nNot searched (request failed): ${errors.join("; ")}` : "";
+  if (!matches.length) {
+    const lower = want.toLocaleLowerCase();
+    const similar = [];
+    for (const [lib, cols] of perLib) for (const c of cols) if (c.path.toLocaleLowerCase().includes(lower)) similar.push(`- ${c.path} (key ${c.key}, ${libLabel(lib)})`);
+    throw new Error(
+      `No collection with the key, name or path '${want}' in ${libs.map(libLabel).join(", ")}.` +
+        (similar.length ? `\nSimilar:\n${similar.slice(0, 20).join("\n")}` : "") +
+        failed +
+        "\nlist_collections lists every collection."
+    );
+  }
+  if (matches.length > 1) {
+    throw new Error(
+      `Collection '${want}' is ambiguous — ${matches.length} collections fit:\n` +
+        matches.map((m) => `- ${m.collection.path} (key ${m.collection.key}, ${libLabel(m.library)})`).join("\n") +
+        "\nPass the key, the full path ('Parent/Child') or library_id." + failed
+    );
+  }
+  const { library, collection } = matches[0];
+  const collections = perLib.get(library);
+  const keys = includeSubcollections ? collectionSubtree(collections, collection.key) : [collection.key];
+  return { library, collection, collections, keys, includeSubcollections };
+}
+
+// The items of these collections of one library, each once, without the ones
+// that count as in the trash. extraParams: further query parameters (q, qmode,
+// tag, itemType, sort, direction). topLevelOnly: /items/top (default) or
+// /items. Order: per collection as Zotero gives it, collections in the order
+// given.
+async function fetchCollectionItems(lib, keys, { extraParams = {}, topLevelOnly = true } = {}) {
+  const pageSize = 100;
+  const seen = new Map();
+  for (const k of keys) {
+    for (let start = 0; ; start += pageSize) {
+      const params = new URLSearchParams({ ...extraParams, format: "json", limit: String(pageSize), start: String(start) });
+      const page = await singleFetch(lib.type, lib.id, `/collections/${encodeURIComponent(k)}/items${topLevelOnly ? "/top" : ""}?${params.toString()}`);
+      if (!Array.isArray(page)) throw new Error(`Unexpected response from ${lib.type}/${lib.id}/collections/${k}/items: expected a JSON array.`);
+      for (const it of page) if (it && it.key && !seen.has(it.key)) seen.set(it.key, it);
+      if (page.length < pageSize) break;
+    }
+  }
+  const { kept } = await withoutTrash(lib.type, lib.id, [...seen.values()]);
+  return kept.map((it) => ({ ...it, _library: lib }));
+}
+
+// What an answer says about the collection it was limited to.
+function collectionRef(scope) {
+  return {
+    library: libraryRef(scope.library),
+    key: scope.collection.key,
+    name: scope.collection.name,
+    path: scope.collection.path,
+    includeSubcollections: scope.includeSubcollections,
+    collectionsIncluded: scope.keys.length,
+  };
 }
 
 // Audits every indexable attachment (PDF, HTML, plain text) in one library,
@@ -812,8 +1002,12 @@ async function resolveTargetLibraries(explicitType, explicitId) {
 // almost no common function words is marked `implausible` — "fully indexed"
 // but not the document's real text (fonts without Unicode mapping, or a wrong
 // font encoding). This is about correctness, the other checks about coverage.
-async function auditOneLibrary(lib, { stopAtFirstPartial = true, checkImplausible = true } = {}) {
-  const attachments = await fetchIndexableAttachments(lib.type, lib.id);
+async function auditOneLibrary(lib, { stopAtFirstPartial = true, checkImplausible = true, itemKeys = null } = {}) {
+  // itemKeys (a Set of top-level item keys, e.g. a collection's): only their
+  // attachments, and attachments that are themselves among them
+  const attachments = (await fetchIndexableAttachments(lib.type, lib.id)).filter(
+    (a) => !itemKeys || itemKeys.has(a.key) || (a.data && itemKeys.has(a.data.parentItem))
+  );
   const results = [];
   for (const att of attachments) {
     const key = att.key;
@@ -847,12 +1041,13 @@ async function auditOneLibrary(lib, { stopAtFirstPartial = true, checkImplausibl
 // {libraries: [auditOneLibrary result], stoppedEarly, librariesSkipped}. With
 // stopAtFirstPartial, further libraries are skipped once one has a partial
 // finding (the fix is the same).
-async function auditIndexCoverage(library_type, library_id, { stopAtFirstPartial = true, checkImplausible = true } = {}) {
-  const targetLibs = await resolveTargetLibraries(library_type, library_id);
+async function auditIndexCoverage(library_type, library_id, { stopAtFirstPartial = true, checkImplausible = true, scope = null } = {}) {
+  // scope: {library, itemKeys: Set} — one library, only these items (a collection)
+  const targetLibs = scope ? [scope.library] : await resolveTargetLibraries(library_type, library_id);
   const libraries = [];
   let stoppedEarly = false;
   for (const lib of targetLibs) {
-    const libResult = await auditOneLibrary(lib, { stopAtFirstPartial, checkImplausible });
+    const libResult = await auditOneLibrary(lib, { stopAtFirstPartial, checkImplausible, itemKeys: scope ? scope.itemKeys : null });
     libraries.push(libResult);
     if (stopAtFirstPartial && libResult.stoppedEarly) {
       stoppedEarly = true;
@@ -961,7 +1156,7 @@ function formatCoverageReport({ libraries, stoppedEarly, librariesSkipped }) {
 // enough that exhaustive is the reasonable default anyway.
 // ---------------------------------------------------------------------------
 
-async function findItemsWithoutAttachmentsInLibrary(lib) {
+async function findItemsWithoutAttachmentsInLibrary(lib, itemKeys = null) {
   const pageSize = 100;
   const noAttachment = [];
   let start = 0;
@@ -971,6 +1166,7 @@ async function findItemsWithoutAttachmentsInLibrary(lib) {
     const page = await singleFetch(lib.type, lib.id, `/items/top?format=json&limit=${pageSize}&start=${start}`);
     for (const raw of page) {
       const it = correctChildCount(trash, raw);
+      if (itemKeys && !itemKeys.has(it.key)) continue;
       if (!it.data || it.data.itemType === "attachment" || it.data.itemType === "note") continue;
       const numChildren = (it.meta && it.meta.numChildren) || 0;
       const title = it.data.title || "(untitled)";
@@ -991,11 +1187,11 @@ async function findItemsWithoutAttachmentsInLibrary(lib) {
 }
 
 // Items without any attachment, per library: [{library, items: [{key, title}]}].
-async function findItemsWithoutAttachments(library_type, library_id) {
-  const targetLibs = await resolveTargetLibraries(library_type, library_id);
+async function findItemsWithoutAttachments(library_type, library_id, scope = null) {
+  const targetLibs = scope ? [scope.library] : await resolveTargetLibraries(library_type, library_id);
   const libraries = [];
   for (const lib of targetLibs) {
-    libraries.push({ library: lib, items: await findItemsWithoutAttachmentsInLibrary(lib) });
+    libraries.push({ library: lib, items: await findItemsWithoutAttachmentsInLibrary(lib, scope ? scope.itemKeys : null) });
   }
   return libraries;
 }
@@ -1042,14 +1238,14 @@ function filterPartiallyIndexed(auditResult) {
 async function auditLibraryCompleteness(
   library_type,
   library_id,
-  { checkNoAttachment = true, checkNoIndex = true, checkPartial = true, checkImplausible = true, stopAtFirstPartial = true } = {}
+  { checkNoAttachment = true, checkNoIndex = true, checkPartial = true, checkImplausible = true, stopAtFirstPartial = true, scope = null } = {}
 ) {
   const result = { noAttachment: null, indexAudit: null };
   if (checkNoAttachment) {
-    result.noAttachment = await findItemsWithoutAttachments(library_type, library_id);
+    result.noAttachment = await findItemsWithoutAttachments(library_type, library_id, scope);
   }
   if (checkNoIndex || checkPartial || checkImplausible) {
-    result.indexAudit = await auditIndexCoverage(library_type, library_id, { stopAtFirstPartial, checkImplausible });
+    result.indexAudit = await auditIndexCoverage(library_type, library_id, { stopAtFirstPartial, checkImplausible, scope });
   }
   return result;
 }
@@ -2088,12 +2284,30 @@ const libraryParams = {
     .string()
     .optional()
     .describe(
-      "Pin the search/lookup to one specific library ID instead of checking all " +
-        "accessible libraries. Use list_libraries to see valid IDs. Omit entirely to " +
+      "Pin the search/lookup to one library instead of checking all accessible libraries: its ID " +
+        "or its name as list_libraries gives it (e.g. 'DarTwin', 'My Library'; case-insensitive). Omit entirely to " +
         "search everything and see which library each result came from — do not pass " +
         "an empty string for that; it's rejected with an error instead of silently " +
         "falling back to 'search everything'."
     ),
+};
+
+// collection / include_subcollections, shared by the tools that list items.
+const collectionParams = {
+  collection: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      "Only items of this collection: its key (e.g. 'AB12CD34'), its name (e.g. 'Resources JKU') or its path " +
+        "from the top ('Parent/Child'), case-insensitive. Looked for in the libraries in scope (library_id narrows " +
+        "it). A name that fits several collections is refused with the candidates; list_collections lists them all."
+    ),
+  include_subcollections: z
+    .boolean()
+    .optional()
+    .describe("With collection: also the items of all its subcollections, at every depth, each item once. Default: true."),
 };
 
 const addedFilterParams = {
@@ -2660,13 +2874,49 @@ defineTool(
       "Discover which libraries this API key can access: the personal 'My Library' " +
       "and every group (e.g. DarTwin) the key has permission to read. Useful for " +
       "reference — the other tools don't need a library_id: they " +
-      "check every accessible library automatically by default. Returns JSON: " +
+      "check every accessible library automatically by default; where given, library_id " +
+      "takes the ID or the name listed here. Returns JSON: " +
       "{mode, libraries: [{type, id, name}]}.",
     inputSchema: {},
   },
   async () => {
     const libs = await getAccessibleLibraries();
     const out = { mode: sources.current().kind, libraries: libs.map(libraryRef) };
+    return jsonResult(out);
+  }
+);
+
+defineTool(
+  "list_collections",
+  {
+    title: "List Zotero collections",
+    description:
+      "List the collections (folders) of every accessible library, or of one (library_id: ID or name). Per " +
+      "collection: key, name, parentCollection, path from the top ('Parent/Child'), and Zotero's counts of its direct " +
+      "items and direct subcollections. 'query' keeps the collections whose path contains it (case-insensitive). The " +
+      "key, name or path can be passed as 'collection' to search_items, list_items_by_added, audit_index_coverage and " +
+      "assess_attachments. Returns JSON: {libraries: [{library, count, collections}], errors?}.",
+    inputSchema: {
+      query: z.string().trim().min(1).optional().describe("Only collections whose path contains this text (case-insensitive)."),
+      ...libraryParams,
+    },
+  },
+  async ({ query, library_type, library_id }) => {
+    const libs = await resolveTargetLibraries(library_type, library_id);
+    const needle = query ? query.toLocaleLowerCase() : null;
+    const libraries = [];
+    const errors = [];
+    for (const lib of libs) {
+      try {
+        const cols = (await fetchCollections(lib)).filter((c) => !needle || c.path.toLocaleLowerCase().includes(needle));
+        libraries.push({ library: libraryRef(lib), count: cols.length, collections: cols });
+      } catch (e) {
+        if (library_id) throw e;
+        errors.push(`${lib.name || `${lib.type}/${lib.id}`} (${lib.type}/${lib.id}): ${e.zoteroMessage ? `HTTP ${e.status} — "${e.zoteroMessage}"` : e.message.split("\n")[0]}`);
+      }
+    }
+    const out = { ...(query ? { query } : {}), libraries };
+    if (errors.length) out.errors = errors;
     return jsonResult(out);
   }
 );
@@ -2683,14 +2933,71 @@ function coverageNotCheckedReminder(qmode) {
   );
 }
 
+// search_items with collection: the collection's items (subtree by default),
+// optionally narrowed by query / tag / the added filter; limit counts all
+// results together (default 100) and 'total' says how many matched.
+async function searchInCollection({
+  query, qmode, tag, limit, detail, fields, added_after, added_before, added_by,
+  check_library_coverage, check_no_attachment, check_no_index, check_partial, check_implausible, stop_at_first_partial,
+  collection, include_subcollections, library_type, library_id,
+}) {
+  const q = isBlank(query) ? null : query.trim();
+  const resolvedLimit = limit === undefined ? 100 : resolveSearchLimit(limit);
+  const resolvedTag = resolveSearchTag(tag);
+  const resolvedQmode = qmode || "titleCreatorYear";
+  const addedFilter = resolveAddedFilter({ added_after, added_before, added_by });
+  const fieldList = normalizeFieldList(fields);
+  const scope = await resolveCollection(collection, { includeSubcollections: include_subcollections !== false, library_type, library_id });
+  const extraParams = {};
+  if (q) Object.assign(extraParams, { q, qmode: resolvedQmode });
+  if (resolvedTag) extraParams.tag = resolvedTag;
+  const all = await fetchCollectionItems(scope.library, scope.keys, { extraParams });
+  const { items: filtered, stats: addedStats } = filterItemsByAdded(all, addedFilter);
+  if (addedFilter) filtered.sort((a, b) => (itemAddedMs(b) ?? -Infinity) - (itemAddedMs(a) ?? -Infinity));
+  const items = filtered.slice(0, resolvedLimit);
+  const notes = [];
+  if (filtered.length > items.length) notes.push(`⚠️ ${filtered.length} items match; the first ${items.length} are listed — raise 'limit'.`);
+  if (addedFilter) notes.push(...toNotes(addedFilterWarnings(addedStats, addedFilter)));
+  if (fields && detail) notes.push("ℹ️ 'fields' given — 'detail' was ignored.");
+  notes.push(...missingFieldNotes(fieldList, items));
+  const out = {
+    query: q,
+    ...(q ? { qmode: resolvedQmode } : {}),
+    collection: collectionRef(scope),
+    ...(addedFilter ? { filter: filterJson(addedFilter) } : {}),
+    count: items.length,
+    total: filtered.length,
+    items: items.map((it) => itemJson(it, { detail: detail || "summary", fields: fieldList })),
+  };
+  if (check_library_coverage) {
+    const opts = {
+      checkNoAttachment: check_no_attachment !== false,
+      checkNoIndex: check_no_index !== false,
+      checkPartial: check_partial !== false,
+      checkImplausible: check_implausible !== false,
+      stopAtFirstPartial: stop_at_first_partial !== false,
+      scope: { library: scope.library, itemKeys: new Set(all.map((it) => it.key)) },
+    };
+    const completeness = await auditLibraryCompleteness(library_type, library_id, opts);
+    out.coverageReport = formatCompletenessReport(completeness, opts);
+  } else if (q) {
+    notes.push(...toNotes(coverageNotCheckedReminder(resolvedQmode)));
+  }
+  if (notes.length) out.notes = notes;
+  return jsonResult(out);
+}
+
 defineTool(
   "search_items",
   {
     title: "Search across Zotero libraries",
     description:
-      "Search for items by text query. By default, searches every library the API " +
+      "Search for items by text query, or list the items of a collection. By default, searches every library the API " +
       "key can access (My Library + every group) and tags each result with its " +
-      "source library. Pass library_id to restrict to just one library. When " +
+      "source library. Pass library_id (ID or name) to restrict to just one library, and collection (key, name or " +
+      "path) to restrict to one collection — with its subcollections unless include_subcollections is false; with " +
+      "collection, query is optional (without it: every item of the collection) and limit counts all results " +
+      "together (default 100), with 'total' giving how many there are. When " +
       "qmode is 'everything', a free reminder is included noting that a relevant " +
       "document could be missing from these results entirely — either because it has " +
       "no attachment at all, or because its matching text falls outside what Zotero " +
@@ -2698,9 +3005,9 @@ defineTool(
       "searched scope (same as audit_index_coverage): items with no attachment, " +
       "attachments with no full-text index, and attachments only partially indexed — " +
       "all three checked by default, each can be turned off explicitly. Returns JSON: " +
-      "{query, qmode, count, items, notes, errors, coverageReport?}; item shape per 'detail' / 'fields'.",
+      "{query, qmode, collection?, count, total?, items, notes, errors, coverageReport?}; item shape per 'detail' / 'fields'.",
     inputSchema: {
-      query: z.string().trim().min(1).describe("Search text (non-empty)"),
+      query: z.string().trim().min(1).optional().describe("Search text (non-empty). Optional only with collection."),
       qmode: z
         .enum(["titleCreatorYear", "everything"])
         .optional()
@@ -2711,7 +3018,8 @@ defineTool(
         .int()
         .positive()
         .optional()
-        .describe("Max results per library to return, must be a positive integer (default: 10)"),
+        .describe("Max results per library to return, must be a positive integer (default: 10). With collection: max results in all (default: 100)."),
+      ...collectionParams,
       check_library_coverage: z
         .boolean()
         .optional()
@@ -2773,9 +3081,20 @@ defineTool(
     check_partial,
     check_implausible,
     stop_at_first_partial,
+    collection,
+    include_subcollections,
     library_type,
     library_id,
   }) => {
+    if (collection !== undefined) {
+      return searchInCollection({
+        query, qmode, tag, limit, detail, fields, added_after, added_before, added_by,
+        check_library_coverage, check_no_attachment, check_no_index, check_partial, check_implausible, stop_at_first_partial,
+        collection, include_subcollections, library_type, library_id,
+      });
+    }
+    if (include_subcollections !== undefined) throw new Error("'include_subcollections' needs 'collection'.");
+    if (isBlank(query)) throw new Error("'query' must not be empty — give a search text, or a collection to list its items.");
     const q = requireNonBlank(query, "query");
     const resolvedLimit = resolveSearchLimit(limit);
     const resolvedTag = resolveSearchTag(tag);
@@ -2851,7 +3170,8 @@ defineTool(
       "Get the metadata of one Zotero item. Default detail 'all': every non-empty field " +
       "Zotero stores for it (volume, pages, publisher, ISSN, extra, …, creators, tags, " +
       "collections, relations, dateAdded/dateModified) as 'data', and its 'meta'. Or 'summary', or " +
-      "only chosen 'fields'. By default checks every accessible library until it finds " +
+      "only chosen 'fields'. Where the collections' keys are shown (detail 'all', or 'collections' among the " +
+      "fields), 'collectionPaths' gives each one's name and path. By default checks every accessible library until it finds " +
       "the item; pass library_id to skip straight to one library. Returns JSON: {item}.",
     inputSchema: {
       item_key: z.string().trim().min(1).describe("The Zotero item key (non-empty)"),
@@ -2866,6 +3186,12 @@ defineTool(
     const inTrash = await trashNote(library.type, library.id, data);
     const item = { ...data, _library: library };
     const out = { item: itemJson(item, { detail: detail || "all", fields: fieldList }) };
+    // the names and paths of its collections, where the answer shows the keys
+    const colKeys = (data.data && Array.isArray(data.data.collections) && data.data.collections) || [];
+    if (colKeys.length && (fieldList ? fieldList.includes("collections") : (detail || "all") === "all")) {
+      const cols = new Map((await fetchCollections(library)).map((c) => [c.key, c]));
+      out.item.collectionPaths = colKeys.map((k) => (cols.has(k) ? { key: k, name: cols.get(k).name, path: cols.get(k).path } : { key: k, name: null, path: null }));
+    }
     const notes = [...(inTrash ? [inTrash] : []), ...(fields && detail ? ["ℹ️ 'fields' given — 'detail' was ignored."] : []), ...missingFieldNotes(fieldList, [item])];
     if (notes.length) out.notes = notes;
     return jsonResult(out);
@@ -3197,7 +3523,9 @@ defineTool(
       "no text query needed (e.g. 'everything added to DarTwin since Monday', 'what did anna add in " +
       "September'). Zotero's API can't filter on these server-side, so this walks each library sorted by " +
       "dateAdded and stops as soon as it passes added_after; a user-only filter with no added_after scans " +
-      "the whole library. By default checks every accessible library; pass library_id to scope to one. " +
+      "the whole library. By default checks every accessible library; pass library_id (ID or name) to scope to one, " +
+      "or collection (key, name or path; with its subcollections unless include_subcollections is false) to list only " +
+      "that collection's items. " +
       "Warnings are included whenever something could make the result incomplete (items without a " +
       "dateAdded, 'added by' not reported by Zotero, the limit being reached). Returns JSON: " +
       "{filter, libraries: [{library, count, limitReached, items, notes}], errors}; item shape per " +
@@ -3222,15 +3550,32 @@ defineTool(
         .positive()
         .optional()
         .describe("Max matches to return per library (default: 25)."),
+      ...collectionParams,
       ...outputParams,
       ...libraryParams,
     },
   },
-  async ({ added_after, added_before, added_by, item_type, top_level_only, limit, detail, fields, library_type, library_id }) => {
+  async ({ added_after, added_before, added_by, item_type, top_level_only, limit, detail, fields, collection, include_subcollections, library_type, library_id }) => {
     const filter = resolveAddedFilter({ added_after, added_before, added_by });
     const resolvedLimit = limit === undefined ? 25 : resolveSearchLimit(limit);
     const itemType = typeof item_type === "string" && item_type.trim() !== "" ? item_type.trim() : undefined;
     const fieldList = normalizeFieldList(fields);
+    if (collection === undefined && include_subcollections !== undefined) throw new Error("'include_subcollections' needs 'collection'.");
+    if (collection !== undefined) {
+      const scope = await resolveCollection(collection, { includeSubcollections: include_subcollections !== false, library_type, library_id });
+      const all = await fetchCollectionItems(scope.library, scope.keys, {
+        extraParams: itemType ? { itemType } : {},
+        topLevelOnly: top_level_only !== false,
+      });
+      const { items: matched, stats } = filterItemsByAdded(all, filter);
+      matched.sort((a, b) => (itemAddedMs(b) ?? -Infinity) - (itemAddedMs(a) ?? -Infinity));
+      const hitLimit = matched.length > resolvedLimit;
+      const result = { libraries: [{ library: scope.library, items: matched.slice(0, resolvedLimit), stats, hitLimit }], errors: [] };
+      const out = { collection: collectionRef(scope), ...listByAddedJson(result, filter, { detail: detail || "summary", fields: fieldList, limit: resolvedLimit }) };
+      const missing = missingFieldNotes(fieldList, result.libraries[0].items);
+      if (missing.length) out.notes = missing;
+      return jsonResult(out);
+    }
     const result = await listItemsByAdded(filter, {
       library_type,
       library_id,
@@ -3309,8 +3654,9 @@ defineTool(
       "check_no_attachment / check_no_index / check_partial / check_implausible as false to " +
       "turn any off explicitly. Independent of any search query — this is what catches a document " +
       "that would be silently missing from qmode='everything' search results, which no per-search " +
-      "check can detect on its own. By default audits every accessible library; pass library_id to " +
-      "scope to just one. By default stops checking further attachments once one is found only " +
+      "check can detect on its own. By default audits every accessible library; pass library_id (ID or name) to " +
+      "scope to just one, or collection (key, name or path; with its subcollections unless include_subcollections " +
+      "is false) to audit only that collection's items. By default stops checking further attachments once one is found only " +
       "partially indexed (the fix is the same regardless of how many more are affected) — never " +
       "stops for a missing attachment or a missing index, only for a confirmed partial one. Set " +
       "stop_at_first_partial to false for the complete picture instead.",
@@ -3330,10 +3676,11 @@ defineTool(
             "for a missing attachment or a missing index. Default: true. Set to false for the " +
             "complete picture across the whole scope."
         ),
+      ...collectionParams,
       ...libraryParams,
     },
   },
-  async ({ check_no_attachment, check_no_index, check_partial, check_implausible, stop_at_first_partial, library_type, library_id }) => {
+  async ({ check_no_attachment, check_no_index, check_partial, check_implausible, stop_at_first_partial, collection, include_subcollections, library_type, library_id }) => {
     const opts = {
       checkNoAttachment: check_no_attachment !== false,
       checkNoIndex: check_no_index !== false,
@@ -3341,8 +3688,18 @@ defineTool(
       checkImplausible: check_implausible !== false,
       stopAtFirstPartial: stop_at_first_partial !== false,
     };
+    if (collection === undefined && include_subcollections !== undefined) throw new Error("'include_subcollections' needs 'collection'.");
+    let head = "";
+    if (collection !== undefined) {
+      const scope = await resolveCollection(collection, { includeSubcollections: include_subcollections !== false, library_type, library_id });
+      const items = await fetchCollectionItems(scope.library, scope.keys);
+      opts.scope = { library: scope.library, itemKeys: new Set(items.map((it) => it.key)) };
+      head =
+        `Scope: collection '${scope.collection.path}' (key ${scope.collection.key}, ${scope.library.name || `${scope.library.type}/${scope.library.id}`}), ` +
+        `${scope.includeSubcollections ? `with its subcollections (${scope.keys.length} collections)` : "without subcollections"}, ${items.length} top-level items.\n\n`;
+    }
     const completeness = await auditLibraryCompleteness(library_type, library_id, opts);
-    return { content: [{ type: "text", text: formatCompletenessReport(completeness, opts) }] };
+    return { content: [{ type: "text", text: head + formatCompletenessReport(completeness, opts) }] };
   }
 );
 
@@ -3472,7 +3829,8 @@ async function assessmentAttachments({ library, itemKeys, collection, tag, all }
   for (const items of await Promise.all(batches.map((b) => paged(`/items?itemKey=${b.map(encodeURIComponent).join(",")}&itemType=-annotation`)))) named.push(...items);
   const missing = keys.filter((k) => !named.some((it) => it.key === k) && !trash.keys.has(k));
   if (missing.length) throw new Error(`Not in library ${id}: ${missing.join(", ")}.`);
-  if (collection) named.push(...(await paged(`/collections/${encodeURIComponent(collection)}/items/top`)));
+  // collection: one key, or several (a collection with its subcollections)
+  for (const ck of [].concat(collection || [])) named.push(...(await paged(`/collections/${encodeURIComponent(ck)}/items/top`)));
   if (tag) named.push(...(await paged(`/items?tag=${encodeURIComponent(tag)}`)));
 
   const pdfs = new Map(); // key → item
@@ -3545,10 +3903,14 @@ defineTool(
       "'needsDecision' — ask the user, then assessment_job action 'decide'. Each PDF is read afresh (local Zotero " +
       "storage, else download), never from a cache.",
     inputSchema: {
-      library_id: z.string().describe("The library to assess (list_libraries), e.g. '6606399'. Required: a job works in one library."),
+      library_id: z.string().describe("The library to assess: its ID or name (list_libraries), e.g. '6606399' or 'DarTwin'. Required: a job works in one library."),
       library_type: z.enum(["user", "group"]).optional().describe("Default: inferred from library_id."),
       item_keys: z.array(z.string()).optional().describe("Items or attachments to assess (parent items: their PDF attachments)."),
-      collection: z.string().optional().describe("A collection key: the PDFs of its items."),
+      collection: z
+        .string()
+        .optional()
+        .describe("A collection of this library — key, name or path ('Parent/Child'), case-insensitive: the PDFs of its items."),
+      include_subcollections: z.boolean().optional().describe("With collection: also the items of all its subcollections, at every depth. Default: true."),
       tag: z.string().optional().describe("A tag: the PDFs of the items (or attachments) carrying it."),
       all: z.boolean().optional().describe("Every PDF attachment of the library."),
       dryRun: z.boolean().optional().describe("Analyse and report only, write nothing. Default: true."),
@@ -3567,11 +3929,19 @@ defineTool(
       recheck: z.boolean().optional().describe("Also assess attachments this build already assessed (skipped by default: same build, same result). Default: false."),
     },
   },
-  async ({ library_id, library_type, item_keys, collection, tag, all, dryRun, concurrency, recheck }) => {
-    const id = requireNonBlank(library_id, "library_id");
+  async ({ library_id, library_type, item_keys, collection, include_subcollections, tag, all, dryRun, concurrency, recheck }) => {
+    requireNonBlank(library_id, "library_id");
     if (!all && !(item_keys && item_keys.length) && !collection && !tag) throw new Error("Give item_keys, collection, tag or all: true.");
-    const type = library_type || ((await inferType(id)) === "users" ? "user" : "group");
-    const input = { library: { type, id }, itemKeys: item_keys, collection, tag, all: Boolean(all) };
+    if (!collection && include_subcollections !== undefined) throw new Error("'include_subcollections' needs 'collection'.");
+    const lib = await resolveLibrary(library_type, library_id);
+    const id = lib.id;
+    const type = lib.type === "users" ? "user" : "group";
+    let collectionKeys;
+    if (collection) {
+      const scope = await resolveCollection(collection, { includeSubcollections: include_subcollections !== false, library_type: type, library_id: id });
+      collectionKeys = scope.keys;
+    }
+    const input = { library: { type, id }, itemKeys: item_keys, collection: collectionKeys, tag, all: Boolean(all) };
     return jsonResult(await jobs().start(input, { dryRun: dryRun !== false, concurrency, recheck: Boolean(recheck) }));
   }
 );
@@ -3630,6 +4000,14 @@ export {
   clearTrashCache,
   normalizeType,
   inferType,
+  resolveLibrary,
+  fetchCollections,
+  collectionSubtree,
+  normalizeCollectionPath,
+  resolveCollection,
+  fetchCollectionItems,
+  collectionRef,
+  searchInCollection,
   isBlank,
   requireNonBlank,
   validateLibraryParams,

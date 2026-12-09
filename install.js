@@ -42,7 +42,7 @@ import { xpiData, PLUGIN_DIR } from "./tools/build-zotero-plugin.mjs";
 const { out } = lib;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER_NAME = "zotero";
-const APP_FILES = ["index.js", "source.js", "document.js", "pdf-engine.js", "zotero-write.js", "analysis-fingerprint.js", "assess.js", "assess-worker.js", "jobs.js", "build-info.js", "package.json", "package-lock.json"];
+const APP_FILES = ["index.js", "source.js", "sync-check.js", "document.js", "pdf-engine.js", "zotero-write.js", "analysis-fingerprint.js", "assess.js", "assess-worker.js", "jobs.js", "build-info.js", "package.json", "package-lock.json"];
 const MARKER_FILE = "install.json";
 const MARKER_ID = "zotero-mcp-installer";
 
