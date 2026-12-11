@@ -93,7 +93,13 @@ async function mcpClient(mod) {
   const call = async (name, args) => {
     const r = await raw(name, args);
     assert.ok(!r.isError, `${name} failed: ${r.content[0].text}`);
-    return r.content[0].text.startsWith("{") ? JSON.parse(r.content[0].text) : r.content[0].text;
+    if (!r.content[0].text.startsWith("{")) return r.content[0].text;
+    const value = JSON.parse(r.content[0].text);
+    if (mod.outputSchemas[name]) {
+      const check = mod.checkOutput(name, value);
+      assert.ok(check.ok, `${name}: answer doesn't fit its output schema — update outputSchemas in index.js: ${check.error}`);
+    }
+    return value;
   };
   return { call, raw, close: () => client.close() };
 }

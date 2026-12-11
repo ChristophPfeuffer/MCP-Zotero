@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { rememberedLocations, oldLocation, existingSettings, buildEntry, needsTargetInstall, lockOutOfSync, chooseSettings, defaultConcurrency, automaticConcurrency, chooseConcurrency, buildRecord, defaultDataDir, compareVersions, pluginStatus, xpiStatus } from "./install.js";
+import { rememberedLocations, oldLocation, existingSettings, buildEntry, needsTargetInstall, lockOutOfSync, chooseSettings, defaultConcurrency, automaticConcurrency, chooseConcurrency, buildRecord, defaultDataDir, compareVersions, pluginStatus, xpiStatus, serverInfoText, API_KEY_PLACEHOLDER } from "./install.js";
 
 test("rememberedLocations: found via the entry's index.js folder + our install.json marker", () => {
   const dir = mkdtempSync(join(tmpdir(), "zot-inst-"));
@@ -187,4 +187,17 @@ test("xpiStatus: null when the committed .xpi equals a fresh build, else what to
   assert.equal(xpiStatus(fresh, Buffer.from("abc")), null);
   assert.match(xpiStatus(fresh, Buffer.from("abd")), /doesn't match.*rebuild/);
   assert.match(xpiStatus(fresh, null), /is missing/);
+});
+
+test("serverInfoText: stdio, the mcpServers entry with the key replaced by a placeholder, and the --list-tools command", () => {
+  const entry = { command: "C:\\Users\\u\\AppData\\Local\\node-wrapper\\node-wrapper.cmd", args: ["C:\\Users\\u\\AppData\\Local\\zotero-mcp\\index.js"], env: { ZOTERO_LOCAL: "false", ZOTERO_API_KEY: "secretsecretsecret", ZOTERO_CONCURRENCY: "3" }, extra: "kept out" };
+  const text = serverInfoText("zotero", entry);
+  assert.ok(!text.includes("secretsecretsecret"), "the key is never printed");
+  assert.match(text, /stdio/);
+  const json = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+  assert.deepEqual(json, { mcpServers: { zotero: { command: entry.command, args: entry.args, env: { ...entry.env, ZOTERO_API_KEY: API_KEY_PLACEHOLDER } } } });
+  assert.ok(text.includes(`${entry.command} ${entry.args[0]} --list-tools`));
+  const local = serverInfoText("zotero", { command: "/opt/node", args: ["/a b/index.js"], env: { ZOTERO_LOCAL: "true" } });
+  assert.ok(!local.includes(API_KEY_PLACEHOLDER), "no placeholder without a key");
+  assert.ok(local.includes('/opt/node "/a b/index.js" --list-tools'), "paths with spaces are quoted");
 });

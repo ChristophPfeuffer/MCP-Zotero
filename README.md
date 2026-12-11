@@ -79,6 +79,27 @@ the "zotero" entry holds in another config file is offered first.
 the key. A previous copy somewhere else (e.g. in the vault) is reported and
 left for you to delete.
 
+Without Claude Desktop (no Claude package or app folder and no config file),
+the installer installs the files for another MCP client and writes no Claude
+Desktop config. The install folders are remembered through the install
+folder's `install.json`; mode and key are asked on every run.
+
+At the end of every run, with or without Claude Desktop, the installer prints
+the server information to copy into any MCP client: the transport (stdio — the
+client starts the server; there is no network address), the client entry in
+the `mcpServers` format (the API key shown as `<your Zotero API key>`; secrets
+are never printed) and the command that prints every tool's schemas:
+
+```
+<node or node-wrapper> <install folder>/index.js --list-tools
+```
+
+`--list-tools` prints, as JSON, what an MCP client gets from `tools/list`
+(the server's name and version and every tool with its description and
+`inputSchema`), plus each JSON tool's `outputSchema` (see "Output (JSON)"). It needs no API key,
+no network and no Zotero. Another client or AI can build its own interface
+from it.
+
 The files in `installer/` and both launchers are shared: identical copies ship
 with every installer that uses the shared Node folder (the launchers differ
 only in `MIN_NODE`). Change them in one repository, then copy the change to the
@@ -163,8 +184,18 @@ compact JSON object. Keys are Zotero's technical field names (`publicationTitle`
 `DOI`, …) — no translated labels. Hints and warnings are in `notes`, failures of
 single libraries in `errors`. Libraries are given as `{type, id, name?}`; the ID
 form (`groups/6606399`) is what `zotero://select/...` links use.
-`item_fulltext` (status line + raw text) and `audit_index_coverage` (report)
-stay plain text.
+`get_document_element`, `assess_attachments` and `assessment_job` answer in
+JSON too. Each JSON tool has an output schema: the shape of its answer, in
+`index.js` (`outputSchemas`). The schemas are documentation for other clients
+and AIs. `node index.js --list-tools` prints them; they are not sent in MCP's
+`tools/list`, and the answers stay plain JSON text (no `structuredContent`).
+Why: MCP clients differ in what they pass to the model. Some read only the
+text, some only `structuredContent` (and drop the text and images), some
+both, so the answer would arrive twice. Text alone works the same in all of
+them. The schemas are loose on purpose (extra properties allowed, properties
+that aren't always there optional). `item_fulltext` (status line + raw text,
+or JSON) and `audit_index_coverage` (report) have no output schema, because
+some of their answers are plain text.
 
 Three levels for items (`search_items`, `list_items_by_added`, `item_metadata`):
 
@@ -534,11 +565,27 @@ against both on 2026-11-30 (group DarTwin):
   - *Annotations.* DarTwin had 570 annotations locally and 569 on the Web API
     (2026-11-30); not explained.
 
+## Maintenance: output schemas
+
+**When you change what a tool returns, update its output schema in the same
+change.** The schemas are in `index.js`, section "Output schemas"
+(`outputSchemas`). They are not checked at runtime, only in the tests: every
+test that calls a tool through an MCP client checks the JSON answer against
+its schema (`checkOutput`), and `index_test.js` checks that every JSON tool
+has a schema. A new tool that answers in JSON needs a schema too; one with
+plain-text answers goes into `TOOLS_WITHOUT_OUTPUT_SCHEMA` in
+`index_test.js`. Check the result with `node index.js --list-tools`.
+`CLAUDE.md` says the same for AI assistants working in this repository.
+
 ## Tests
 
 ```
 node --test
 ```
+
+Some tests run only where `pdfjs-dist` and `@napi-rs/canvas` load (they're
+skipped otherwise), among them `get_document_element` end to end against its
+output schema.
 
 Launcher scenarios (the Node.js rules above, in a throw-away folder): double-click
 `testMAC.command` / `testWIN.cmd`, or `npm run test:launcher` (macOS/Linux).

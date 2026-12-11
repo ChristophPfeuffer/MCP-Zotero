@@ -186,6 +186,27 @@ function resolveConfigPath(candidates, exists = fs.existsSync) {
   );
 }
 
+// Whether Claude Desktop is installed for this user, and why we think so:
+// { installed, reason }. Windows: an installed Claude package, the classic
+// installer's folder (%LOCALAPPDATA%\AnthropicClaude) or an existing config
+// file. macOS: Claude.app in /Applications or ~/Applications, or an existing
+// config file. Elsewhere: an existing config file. Without one of these the
+// installer writes nothing to Claude Desktop (a wrong "no" does no harm: the
+// server information is printed on every run anyway).
+function claudeDesktopInstalled({ platform = process.platform, env = process.env, home = os.homedir(), exists = fs.existsSync, candidates } = {}) {
+  const cands = candidates || candidateConfigPaths({ platform, env, home });
+  const installedPkg = cands.find((c) => c.tag === "installed");
+  if (installedPkg) return { installed: true, reason: `Windows package ${(installedPkg.path.match(/Claude_[A-Za-z0-9]+/) || ["Claude"])[0]}` };
+  const apps = [];
+  if (platform === "win32") apps.push(path.join(env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "AnthropicClaude"));
+  if (platform === "darwin") apps.push("/Applications/Claude.app", path.join(home, "Applications", "Claude.app"));
+  const app = apps.find((a) => exists(a));
+  if (app) return { installed: true, reason: app };
+  const cfg = cands.find((c) => exists(c.path));
+  if (cfg) return { installed: true, reason: `config file ${cfg.path}` };
+  return { installed: false, reason: "no Claude Desktop app or config file found" };
+}
+
 // Which Claude Desktop config to use — always printed, never silent. With
 // exactly one installed Claude package (Windows), that package's file, without
 // asking; other existing files are reported as not read by Claude Desktop.
@@ -708,6 +729,7 @@ module.exports = {
   defaultTarget,
   installedClaudePackages,
   candidateConfigPaths,
+  claudeDesktopInstalled,
   resolveConfigPath,
   chooseConfigPath,
   secretFromConfigs,

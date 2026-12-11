@@ -152,6 +152,25 @@ export function buildEntry({ existingEntry, command, targetDir, useLocal, apiKey
   return { ...(existingEntry || {}), command, args: [join(targetDir, "index.js")], env };
 }
 
+// The server information printed at the end of every run, to copy into any
+// MCP client: the transport, the client entry (mcpServers format, the API key
+// replaced by a placeholder — secrets are never printed) and the command that
+// prints every tool's input and output schema (index.js --list-tools).
+export const API_KEY_PLACEHOLDER = "<your Zotero API key>";
+export function serverInfoText(name, entry) {
+  const env = { ...(entry.env || {}) };
+  if (typeof env.ZOTERO_API_KEY === "string" && env.ZOTERO_API_KEY) env.ZOTERO_API_KEY = API_KEY_PLACEHOLDER;
+  const quote = (s) => (/[\s"]/.test(s) ? `"${s}"` : s);
+  const lines = [
+    "Transport: stdio — the MCP client starts the command below and talks to it over stdin/stdout; there is no network address.",
+    "Client entry (the mcpServers format of Claude Desktop, which many MCP clients read):",
+    JSON.stringify({ mcpServers: { [name]: { command: entry.command, args: entry.args, env } } }, null, 2),
+  ];
+  if (env.ZOTERO_API_KEY === API_KEY_PLACEHOLDER) lines.push(`Replace ${API_KEY_PLACEHOLDER} with the key (https://www.zotero.org/settings/keys).`);
+  lines.push("Tools with their input and output schemas (JSON, the same as MCP's tools/list):", `  ${[entry.command, ...(entry.args || []), "--list-tools"].map(quote).join(" ")}`);
+  return lines.join("\n");
+}
+
 // Dependencies in the install folder need (re)installing when they're missing
 // or package.json / package-lock.json changed.
 // Declared dependencies missing from package-lock.json (lock not updated
@@ -390,24 +409,45 @@ export async function main() {
 
   const prompter = lib.createPrompter();
   try {
-    const { path: configPath, others } = await lib.chooseConfigPath(prompter, { serverName: SERVER_NAME });
-    const config = lib.readClaudeConfig(configPath);
-    const existingEntry = config.mcpServers[SERVER_NAME];
-    const otherKey = lib.secretFromConfigs(others, SERVER_NAME, "ZOTERO_API_KEY");
-    const { targetDir, wrapperDir } = await chooseLocations(prompter, config, existingEntry, changeLocations);
-    const { useLocal, apiKey } = await chooseSettings(prompter, existingEntry, changeSettings, { otherKey });
-    const command = await installFiles(prompter, targetDir, wrapperDir);
+    const candidates = lib.candidateConfigPaths(); // asks Windows for the Claude package once
+    const claude = lib.claudeDesktopInstalled({ candidates });
+    let entry;
+    if (claude.installed) {
+      const { path: configPath, others } = await lib.chooseConfigPath(prompter, { serverName: SERVER_NAME, candidates });
+      const config = lib.readClaudeConfig(configPath);
+      const existingEntry = config.mcpServers[SERVER_NAME];
+      const otherKey = lib.secretFromConfigs(others, SERVER_NAME, "ZOTERO_API_KEY");
+      const { targetDir, wrapperDir } = await chooseLocations(prompter, config, existingEntry, changeLocations);
+      const { useLocal, apiKey } = await chooseSettings(prompter, existingEntry, changeSettings, { otherKey });
+      const command = await installFiles(prompter, targetDir, wrapperDir);
 
-    out.section("3/3 — Claude Desktop");
-    const concurrency = await chooseConcurrency(prompter, existingEntry);
-    const entry = buildEntry({ existingEntry, command, targetDir, useLocal, apiKey, concurrency, dataDir: defaultDataDir() || undefined });
-    const status = await lib.applyClaudeEntry({ configPath, name: SERVER_NAME, entry, prompter });
-    if (status === "new" || status === "changed") {
-      out.warn(`Restart Claude Desktop (${process.platform === "darwin" ? "Cmd+Q" : "fully quit, not just close the window"}) to load "${SERVER_NAME}".`);
-      const old = oldLocation(existingEntry, targetDir);
-      if (old) out.debug(`The old copy in ${old} is no longer used; delete it once everything works.`);
+      out.section("3/3 — Claude Desktop");
+      const concurrency = await chooseConcurrency(prompter, existingEntry);
+      entry = buildEntry({ existingEntry, command, targetDir, useLocal, apiKey, concurrency, dataDir: defaultDataDir() || undefined });
+      const status = await lib.applyClaudeEntry({ configPath, name: SERVER_NAME, entry, prompter });
+      if (status === "new" || status === "changed") {
+        out.warn(`Restart Claude Desktop (${process.platform === "darwin" ? "Cmd+Q" : "fully quit, not just close the window"}) to load "${SERVER_NAME}".`);
+        const old = oldLocation(existingEntry, targetDir);
+        if (old) out.debug(`The old copy in ${old} is no longer used; delete it once everything works.`);
+      }
+      if (!useLocal && !apiKey) out.warn("No API key set — the Web API mode won't work until one is added. Re-run the installer to set it.");
+    } else {
+      // No Claude Desktop: install for another MCP client. Nothing is written
+      // to a Claude Desktop config; the folders are remembered through the
+      // install folder's install.json, mode and key are asked on every run.
+      out.warn(`Claude Desktop not found (${claude.reason}) — installing for another MCP client; no Claude Desktop config is written.`);
+      const noConfig = { mcpServers: {} };
+      const knownInstall = { args: [join(lib.defaultTarget("zotero-mcp"), "index.js")] };
+      const { targetDir, wrapperDir } = await chooseLocations(prompter, noConfig, knownInstall, changeLocations);
+      const { useLocal, apiKey } = await chooseSettings(prompter, undefined, changeSettings);
+      const command = await installFiles(prompter, targetDir, wrapperDir);
+      out.section("3/3 — MCP client");
+      const concurrency = await chooseConcurrency(prompter, undefined);
+      entry = buildEntry({ existingEntry: undefined, command, targetDir, useLocal, apiKey, concurrency, dataDir: defaultDataDir() || undefined });
     }
-    if (!useLocal && !apiKey) out.warn("No API key set — the Web API mode won't work until one is added. Re-run the installer to set it.");
+
+    out.section("Server information — copy into any MCP client");
+    console.log(serverInfoText(SERVER_NAME, entry));
   } finally {
     prompter.close();
   }

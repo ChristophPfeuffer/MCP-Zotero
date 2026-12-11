@@ -38,7 +38,7 @@ const API_KEY = process.env.ZOTERO_API_KEY || "";
 // call by defineTool).
 const sources = createSources({ mode: readMode(process.env), apiKey: API_KEY });
 
-if (!sources.configured.local && !API_KEY) {
+if (!sources.configured.local && !API_KEY && !process.argv.includes("--list-tools")) {
   console.error(
     "[zotero-annotations] Warning: ZOTERO_API_KEY is not set. " +
       "Required for any Web API calls. Create one at https://www.zotero.org/settings/keys"
@@ -2862,6 +2862,211 @@ const outputParams = {
 };
 
 // ---------------------------------------------------------------------------
+// Output schemas
+// ---------------------------------------------------------------------------
+// MAINTENANCE — read before changing what a tool returns. Every tool that
+// answers in JSON declares the shape of that answer here. The schemas are
+// documentation for other clients and AIs, not part of the MCP answer: the
+// tools return their JSON as text only (no MCP outputSchema/structuredContent
+// — some clients would get the answer twice, others would drop the text or
+// the images). `node index.js --list-tools` prints them as each tool's
+// outputSchema. They are not checked at runtime, only in the tests: every
+// test that calls a tool through an MCP client checks the JSON answer
+// against its schema (checkOutput; index_test.js, files_test.js,
+// collections_test.js, assess_test.js). So: change a tool's output → update
+// its schema here in the same change, and run `npm test`. See also CLAUDE.md
+// and README "Maintenance".
+// Loose on purpose: extra properties are allowed (.passthrough()), and
+// properties that aren't always there are optional. item_fulltext and
+// audit_index_coverage have no output schema: some of their answers are
+// plain text.
+const looseObject = (shape) => z.object(shape).passthrough();
+const notesOut = z.array(z.string()).optional().describe("Hints and warnings for the reader, each starting with an emoji.");
+const errorsOut = z.array(z.string()).optional().describe("Libraries that could not be read; the others answered.");
+const libraryOut = looseObject({
+  type: z.enum(["user", "group"]),
+  id: z.string().describe("Zotero's library ID, as in zotero:// links."),
+  name: z.string().optional(),
+});
+const collectionOut = looseObject({
+  library: libraryOut,
+  key: z.string(),
+  name: z.string(),
+  path: z.string().describe("Path from the top, 'Parent/Child'."),
+  includeSubcollections: z.boolean(),
+  collectionsIncluded: z.number().int(),
+});
+const filterOut = looseObject({
+  addedAfter: z.string().optional().describe("ISO date."),
+  addedBefore: z.string().optional().describe("ISO date."),
+  addedBy: z.unknown().optional(),
+});
+const itemOut = looseObject({
+  key: z.string(),
+  library: libraryOut.nullable().optional(),
+  itemType: z.string().optional(),
+  title: z.string().optional(),
+  filename: z.string().optional(),
+  creators: z.array(z.unknown()).optional().describe("Zotero's creators, each with creatorType."),
+  date: z.string().optional(),
+  DOI: z.string().optional(),
+  abstractExcerpt: z.string().optional().describe("detail 'summary': the first 300 characters of abstractNote."),
+  abstractTruncated: z.boolean().optional(),
+  tags: z.array(z.unknown()).optional(),
+  dateAdded: z.string().optional(),
+  data: z.record(z.unknown()).optional().describe("detail 'all': every non-empty Zotero field, under Zotero's names."),
+  meta: z.record(z.unknown()).optional().describe("Zotero's meta properties, e.g. numChildren, createdByUser."),
+  fields: z.record(z.unknown()).optional().describe("With 'fields': the requested properties (null when empty)."),
+  notInType: z.array(z.string()).optional().describe("With 'fields': requested names this item doesn't have."),
+  collectionPaths: z.array(looseObject({ key: z.string(), name: z.string().nullable(), path: z.string().nullable() })).optional(),
+}).describe("One Zotero item: detail 'summary', 'all' or the requested 'fields'.");
+const jobOut = {
+  jobId: z.string().optional(),
+  state: z.string().optional(),
+  dryRun: z.boolean().optional(),
+  units: z.number().int().optional().describe("Number of PDFs (units) in the job."),
+  counts: z.record(z.number()).optional().describe("Units per state."),
+  classes: z.record(z.number()).optional().describe("Units per text class combination."),
+  time: z.record(z.unknown()).optional(),
+  needsDecision: looseObject({ byOldBuild: z.record(z.number()), ask: z.string() }).optional(),
+  items: z.array(z.record(z.unknown())).optional().describe("With detail: every unit."),
+  note: z.string().optional(),
+  notes: z.array(z.string()).optional(),
+  error: z.unknown().optional(),
+};
+
+const outputSchemas = {
+  list_libraries: {
+    mode: z.string().describe("Which API answered: web or local."),
+    libraries: z.array(libraryOut),
+  },
+  list_collections: {
+    query: z.string().optional(),
+    libraries: z.array(
+      looseObject({
+        library: libraryOut,
+        count: z.number().int(),
+        collections: z.array(
+          looseObject({
+            key: z.string(),
+            name: z.string(),
+            parentCollection: z.string().nullable(),
+            path: z.string(),
+            numItems: z.number().int().nullable(),
+            numCollections: z.number().int().nullable(),
+          })
+        ),
+      })
+    ),
+    errors: errorsOut,
+  },
+  search_items: {
+    query: z.string().nullable(),
+    qmode: z.string().optional(),
+    collection: collectionOut.optional(),
+    filter: filterOut.optional(),
+    count: z.number().int(),
+    total: z.number().int().optional().describe("With collection: all matches; 'count' is limited by 'limit'."),
+    items: z.array(itemOut),
+    coverageReport: z.string().optional().describe("With check_library_coverage: the completeness report as text."),
+    notes: notesOut,
+    errors: errorsOut,
+  },
+  item_metadata: {
+    item: itemOut,
+    notes: notesOut,
+  },
+  get_document_element: {
+    attachmentKey: z.string(),
+    library: libraryOut,
+    source: z.string().describe("file-pdf, file-html or zotero-index."),
+    readingOrder: z.string().optional(),
+    pages: z.number().int().optional(),
+    element: z.record(z.unknown()).optional().describe("With element_id: the element, with page and link."),
+    evidence: z
+      .union([z.record(z.unknown()), z.array(z.record(z.unknown()))])
+      .optional()
+      .describe("What the image blocks after this JSON show: one area, or a list of pages."),
+    notes: notesOut,
+  },
+  get_annotations: {
+    library: libraryOut,
+    attachmentKey: z.string(),
+    status: looseObject({
+      complete: z.boolean(),
+      stopReason: z.unknown(),
+      fetched: z.number().int(),
+      start: z.number().int(),
+      total: z.number().int().optional(),
+      nextStart: z.number().int().optional().describe("Pass as 'start' to fetch the next part."),
+      countIssue: z.unknown().optional(),
+    }),
+    notes: z.array(z.string()),
+    annotations: z.array(
+      looseObject({
+        key: z.string(),
+        annotationType: z.string().optional(),
+        page: z.string().optional().describe("'p. 345' (printed page) or 'pos. N' (N-th page of the file)."),
+        link: z.string().optional().describe("zotero://open-pdf link to the annotation."),
+        annotationColor: z.string().optional(),
+        annotationText: z.string().optional(),
+        annotationComment: z.string().optional(),
+        tags: z.array(z.unknown()).optional(),
+        dateAdded: z.string().optional(),
+        createdByUser: z.unknown().optional(),
+      })
+    ),
+  },
+  get_children: {
+    library: libraryOut,
+    parentKey: z.string(),
+    count: z.number().int(),
+    children: z.array(
+      looseObject({
+        key: z.string(),
+        itemType: z.string().optional(),
+        title: z.string().optional(),
+        contentType: z.string().optional(),
+        filename: z.string().optional(),
+        linkMode: z.string().optional(),
+        annotationType: z.string().optional(),
+        notePreview: z.string().optional(),
+      })
+    ),
+    notes: notesOut,
+  },
+  list_items_by_added: {
+    collection: collectionOut.optional(),
+    filter: filterOut,
+    order: z.string(),
+    libraries: z.array(
+      looseObject({
+        library: libraryOut,
+        count: z.number().int(),
+        limitReached: z.boolean(),
+        items: z.array(itemOut),
+        notes: notesOut,
+      })
+    ),
+    notes: notesOut,
+    errors: errorsOut,
+  },
+  list_item_fields: {
+    itemType: z.string().optional(),
+    locale: z.string().optional(),
+    itemTypes: z.array(z.union([z.string(), z.record(z.unknown())])).optional(),
+    fields: z.array(z.union([z.string(), z.record(z.unknown())])).describe("Field names; with locale {field, localized}."),
+    creatorTypes: z.array(z.union([z.string(), z.record(z.unknown())])).optional(),
+    alsoAccepted: z.record(z.unknown()),
+  },
+  assess_attachments: jobOut,
+  assessment_job: {
+    ...jobOut,
+    jobs: z.array(z.record(z.unknown())).optional().describe("action 'list': the jobs."),
+  },
+};
+
+// ---------------------------------------------------------------------------
 // Server + tools
 // ---------------------------------------------------------------------------
 
@@ -2880,6 +3085,17 @@ const toolSchemas = {};
 function defineTool(name, config, handler) {
   toolSchemas[name] = config.inputSchema;
   return server.registerTool(name, config, (...args) => sources.run(sources.configured, () => handler(...args)));
+}
+
+// Checks a tool's JSON answer against its output schema (outputSchemas):
+// { ok: true } or { ok: false, error }. Used by the tests only — the schemas
+// are not enforced at runtime. A tool without a schema is an error, so a
+// test can't silently skip one.
+function checkOutput(name, value) {
+  const shape = outputSchemas[name];
+  if (!shape) return { ok: false, error: `no output schema for '${name}'` };
+  const r = z.object(shape).safeParse(value);
+  return r.success ? { ok: true } : { ok: false, error: r.error.message };
 }
 
 defineTool(
@@ -3994,7 +4210,39 @@ defineTool(
 // (e.g. `node index.js`), not when it's imported elsewhere — such as by the
 // test suite, which imports these functions to test them in isolation.
 const isMainModule = import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMainModule) {
+
+// The server's self-description: what MCP clients get from tools/list (name,
+// version, every tool with its description and inputSchema), plus each JSON
+// tool's outputSchema from outputSchemas (not part of tools/list). Asked
+// through an in-memory MCP client; no network, no API key, no Zotero needed.
+async function listToolsJson() {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverSide);
+  const client = new Client({ name: "list-tools", version: "1" });
+  await client.connect(clientSide);
+  try {
+    const { tools } = await client.listTools();
+    // the output schemas (documentation, not sent by tools/list), converted
+    // the way the SDK converts input schemas
+    const { toJsonSchemaCompat } = await import("@modelcontextprotocol/sdk/server/zod-json-schema-compat.js");
+    for (const t of tools) {
+      if (outputSchemas[t.name]) t.outputSchema = toJsonSchemaCompat(z.object(outputSchemas[t.name]), { strictUnions: true, pipeStrategy: "output" });
+    }
+    return { server: client.getServerVersion(), transport: "stdio", tools };
+  } finally {
+    await client.close();
+  }
+}
+
+if (isMainModule && process.argv.includes("--list-tools")) {
+  // `node index.js --list-tools`: print the schemas and exit (for another
+  // client or AI to build its own interface); doesn't start serving.
+  // exit only once the output is written: on a pipe, process.exit right
+  // after write() would cut it off (stdout to a pipe is asynchronous)
+  process.stdout.write(JSON.stringify(await listToolsJson(), null, 2) + "\n", () => process.exit(0));
+} else if (isMainModule) {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   // stderr only: stdout carries the MCP protocol. Never print the API key.
@@ -4005,6 +4253,9 @@ if (isMainModule) {
 
 export {
   sources,
+  outputSchemas,
+  listToolsJson,
+  checkOutput,
   buildApiError,
   buildNetworkError,
   isNetworkError,

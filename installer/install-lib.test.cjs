@@ -129,6 +129,22 @@ test("candidateConfigPaths + resolveConfigPath: an installed package wins over a
   assert.equal(lib.resolveConfigPath(c, standardOnly).tag, "installed", "stale standard file must not win");
 });
 
+test("claudeDesktopInstalled: package, app folder or config file -> installed; nothing -> not installed", () => {
+  const W = { platform: "win32", env: { APPDATA: "C:\\R", LOCALAPPDATA: "C:\\L" }, home: "C:\\H" };
+  const pkgCands = [{ path: path.join("C:\\L", "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming", "Claude", "claude_desktop_config.json"), tag: "installed" }];
+  const viaPkg = lib.claudeDesktopInstalled({ ...W, exists: () => false, candidates: pkgCands });
+  assert.equal(viaPkg.installed, true);
+  assert.match(viaPkg.reason, /Claude_pzs8sxrjxfjjc/);
+  const std = [{ path: path.join("C:\\R", "Claude", "claude_desktop_config.json"), tag: "standard" }];
+  assert.equal(lib.claudeDesktopInstalled({ ...W, exists: (p) => p === path.join("C:\\L", "AnthropicClaude"), candidates: std }).installed, true, "classic installer folder");
+  assert.equal(lib.claudeDesktopInstalled({ ...W, exists: (p) => p === std[0].path, candidates: std }).installed, true, "config file");
+  assert.deepEqual(lib.claudeDesktopInstalled({ ...W, exists: () => false, candidates: std }), { installed: false, reason: "no Claude Desktop app or config file found" });
+  const M = { platform: "darwin", env: {}, home: "/Users/u" };
+  assert.equal(lib.claudeDesktopInstalled({ ...M, exists: (p) => p === "/Applications/Claude.app" }).installed, true);
+  assert.equal(lib.claudeDesktopInstalled({ ...M, exists: (p) => p === path.join("/Users/u", "Applications", "Claude.app") }).installed, true);
+  assert.equal(lib.claudeDesktopInstalled({ ...M, exists: () => false }).installed, false);
+});
+
 test("planEntry: unchanged / new / changed (with masked key in the change list)", () => {
   const entry = { command: "n", args: ["x"], env: { OBSIDIAN_API_KEY: "abcdefghijklmnop" } };
   const config = { mcpServers: { obsidian: { args: ["x"], env: { OBSIDIAN_API_KEY: "abcdefghijklmnop" }, command: "n" } } };

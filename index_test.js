@@ -2577,7 +2577,11 @@ test("tools end to end: JSON answers from search_items, item_metadata, list_item
   const call = async (name, args) => {
     const r = await client.callTool({ name, arguments: args });
     assert.ok(!r.isError, `${name} failed: ${r.content[0].text}`);
-    return JSON.parse(r.content[0].text);
+    assert.equal(r.structuredContent, undefined, "text only: no structuredContent");
+    const value = JSON.parse(r.content[0].text);
+    const check = mod.checkOutput(name, value);
+    assert.ok(check.ok, `${name}: answer doesn't fit its output schema — update outputSchemas in index.js: ${check.error}`);
+    return value;
   };
   try {
     const search = await call("search_items", { query: "paper" });
@@ -3059,4 +3063,62 @@ test("zoteroFetch: responses without rate-limit headers (and fakes without heade
   globalThis.fetch = async () => ({ ok: false, status: 404, statusText: "", text: async () => "" });
   assert.equal((await zoteroFetch("https://api.zotero.org/groups/1/items/X")).status, 404);
   assert.deepEqual(waits, []);
+});
+
+// ---------------------------------------------------------------------------
+// Output schemas (see "Output schemas" in index.js): every JSON tool declares
+// one, clients see it in tools/list, and it actually rejects a wrong answer.
+// ---------------------------------------------------------------------------
+
+const TOOLS_WITHOUT_OUTPUT_SCHEMA = ["audit_index_coverage", "item_fulltext"];
+
+test("output schemas: every tool but the two text tools has one; tools/list sends none, --list-tools prints them", async () => {
+  const mod = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const expected = Object.keys(mod.toolSchemas).filter((n) => !TOOLS_WITHOUT_OUTPUT_SCHEMA.includes(n)).sort();
+  assert.deepEqual(Object.keys(mod.outputSchemas).sort(), expected, "a new JSON tool needs an entry in outputSchemas (index.js); a text tool goes into TOOLS_WITHOUT_OUTPUT_SCHEMA");
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await mod.server.connect(a);
+  const client = new Client({ name: "t", version: "1" });
+  await client.connect(b);
+  try {
+    const { tools } = await client.listTools();
+    assert.deepEqual(tools.filter((t) => t.outputSchema).map((t) => t.name), [], "the schemas are documentation, not sent in tools/list");
+  } finally {
+    await client.close();
+  }
+  const listed = (await mod.listToolsJson()).tools;
+  assert.deepEqual(listed.filter((t) => t.outputSchema).map((t) => t.name).sort(), expected);
+  for (const t of listed.filter((t) => t.outputSchema)) assert.equal(t.outputSchema.type, "object", t.name);
+});
+
+test("checkOutput: a wrong answer is rejected, extra properties are allowed, a tool without schema is an error", async () => {
+  const mod = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  assert.ok(mod.checkOutput("list_libraries", { mode: "web", libraries: [{ type: "group", id: "6606399", name: "DarTwin", extra: 1 }] }).ok);
+  assert.ok(!mod.checkOutput("list_libraries", { mode: "web", libraries: [{ type: "group", id: 6606399 }] }).ok, "id must be a string");
+  assert.ok(!mod.checkOutput("list_libraries", { libraries: [] }).ok, "mode is required");
+  assert.ok(!mod.checkOutput("get_children", { library: { type: "user", id: "1" }, parentKey: "K1", count: "1", children: [] }).ok, "count must be a number");
+  assert.match(mod.checkOutput("item_fulltext", {}).error, /no output schema/);
+});
+
+test("--list-tools: the tools/list answer with server name and version, without an API key or network", async () => {
+  const mod = await freshImport({ ZOTERO_API_KEY: "", ZOTERO_LOCAL: "false" });
+  globalThis.fetch = async (url) => assert.fail(`no network for --list-tools: ${url}`);
+  const j = await mod.listToolsJson();
+  assert.equal(j.server.name, "zotero-annotations");
+  assert.equal(j.transport, "stdio");
+  assert.deepEqual(j.tools.map((t) => t.name).sort(), Object.keys(mod.toolSchemas).sort());
+  const children = j.tools.find((t) => t.name === "get_children");
+  assert.equal(children.inputSchema.type, "object");
+  assert.ok(children.outputSchema.properties.children, "output schema included");
+});
+
+test("--list-tools as a process: the whole JSON arrives through a pipe (no cut-off), exit code 0", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const r = spawnSync(process.execPath, ["index.js", "--list-tools"], { encoding: "utf8", env: { ...process.env, ZOTERO_API_KEY: "", ZOTERO_LOCAL: "false" }, maxBuffer: 64 * 2 ** 20 });
+  assert.equal(r.status, 0, r.stderr);
+  const j = JSON.parse(r.stdout);
+  assert.ok(r.stdout.length > 65536, "larger than one pipe buffer, so a cut-off would show");
+  assert.ok(j.tools.length >= 13);
 });

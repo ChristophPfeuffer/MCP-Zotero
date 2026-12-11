@@ -361,6 +361,33 @@ test("real canvas: a page region renders to a PNG", { skip: !(hasPdfjs && hasCan
   await E.closePdf(r.handle);
 });
 
+test("get_document_element end to end: element and page answers fit the output schema, with their images", { skip: !(hasPdfjs && hasCanvas) && "pdfjs-dist/@napi-rs/canvas not installed here" }, async () => {
+  const mod = await freshImport({ ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const base = indexOnlyServer();
+  const pdf = makePdf();
+  globalThis.fetch = async (url, opts) => (new URL(url).pathname === "/groups/9/items/ATT1/file" ? res(pdf) : base(url, opts));
+  const { doc } = await mod.loadDocument("ATT1", "group", "9", { source: "file" });
+  const el = doc.elements.find((e) => e.box && e.position !== undefined);
+  assert.ok(el, `an element with an area: ${JSON.stringify(doc.elements)}`);
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await mod.server.connect(a);
+  const client = new Client({ name: "t", version: "1" });
+  await client.connect(b);
+  try {
+    for (const args of [{ attachment_key: "ATT1", element_id: el.id }, { attachment_key: "ATT1", page: "pos.\u00a01" }]) {
+      const r = await client.callTool({ name: "get_document_element", arguments: args });
+      assert.ok(!r.isError, r.content[0].text);
+      const check = mod.checkOutput("get_document_element", JSON.parse(r.content[0].text));
+      assert.ok(check.ok, `answer doesn't fit its output schema — update outputSchemas in index.js: ${check.error}`);
+      assert.equal(r.content[1].type, "image", "the evidence image follows the JSON");
+    }
+  } finally {
+    await client.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Book sections without their own file -> read from the book
 // ---------------------------------------------------------------------------

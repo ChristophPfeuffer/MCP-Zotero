@@ -27,6 +27,17 @@ const SENT = "The model of the digital twin is stored in the repository and the 
 const page = (position, lines, font = "Times", extra = {}) => ({ position, pageW: 440, pageH: 666, graphics: [], runs: lines.map((t, i) => ({ str: t, x: 60, y: 600 - i * 13, w: 320, size: 10, font, ...extra })) });
 const docOf = (pages) => D.buildPdfDocument(pages);
 
+// A job answer (start/status/list) against the tool's output schema in
+// index.js (checkOutput).
+async function checkJobAnswer(tool, value) {
+  const prev = { ...process.env };
+  Object.assign(process.env, { ZOTERO_API_KEY: "k", ZOTERO_LOCAL: "false" });
+  const { checkOutput } = await import("./index.js");
+  process.env = prev;
+  const r = checkOutput(tool, JSON.parse(JSON.stringify(value)));
+  assert.ok(r.ok, `${tool}: answer doesn't fit its output schema — update outputSchemas in index.js: ${r.error}`);
+}
+
 // --- assess.js ------------------------------------------------------------------
 
 test("assessment: plausible pages only → text:plausible, no finding, a note text anyway (deterministic)", () => {
@@ -255,9 +266,13 @@ test("jobs: 12 workers, still at most 4 Zotero requests at once; loading waits f
     });
     const j = await m.start({ library: LIB, all: true }, { dryRun: false });
     assert.equal(j.concurrency, 12);
+    await checkJobAnswer("assess_attachments", j);
     await m.settled(j.jobId);
     const s = m.status(j.jobId, { detail: true });
     assert.equal(s.state, "done", JSON.stringify(s.failed || s.error));
+    await checkJobAnswer("assessment_job", s);
+    await checkJobAnswer("assessment_job", m.status(j.jobId));
+    await checkJobAnswer("assessment_job", { jobs: m.list() });
     assert.deepEqual(s.counts, { done: 40 });
     assert.equal(peak, 4, "never more than Zotero's 4 concurrent requests, with 12 workers");
     assert.equal(localReadsInSlot, 0);
@@ -435,7 +450,8 @@ test("jobs: cancel — no new PDFs start, loaded but unanalysed ones go back to 
     assert.equal(s.state, "cancelled");
     assert.ok(!s.counts.running, "nothing left 'running'");
     assert.ok(s.counts.pending >= 9, JSON.stringify(s.counts));
-    m.resume(jobId);
+    await checkJobAnswer("assessment_job", s);
+    await checkJobAnswer("assessment_job", m.resume(jobId));
     await m.settled(jobId);
     assert.deepEqual(m.status(jobId).counts, { done: 12 });
   } finally {
