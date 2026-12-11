@@ -126,8 +126,9 @@ function defaultTarget(name, opts) {
 // The Claude Desktop packages Windows has installed for this user, asked
 // from Windows itself (Get-AppxPackage), e.g. ["Claude_pzs8sxrjxfjjc"].
 // Store, WinGet and claude-setup.exe all install Claude Desktop as such a
-// package (MSIX); its config then lives in the package's redirected
-// "Roaming" folder, and %APPDATA%\Claude\ is not read (Claude's own "Edit
+// package (MSIX); its config then lives either in %LOCALAPPDATA%\Claude-Data\
+// <package>\ (current layout) or in the package's redirected "Roaming" folder
+// (older layout), and %APPDATA%\Claude\ is not read (Claude's own "Edit
 // Config" button may still open that one). [] on other systems, without a
 // package, or when PowerShell can't be asked.
 function installedClaudePackages({ platform = process.platform, run = spawnSync } = {}) {
@@ -145,22 +146,42 @@ function installedClaudePackages({ platform = process.platform, run = spawnSync 
 
 // Every plausible Claude Desktop config location. On Windows, an installed
 // Claude package (installedClaudePackages) comes first, tagged "installed":
-// that is the file the app reads. Then the standard %APPDATA% one, then any
-// other %LOCALAPPDATA%\Packages\Claude_* folder (e.g. left over from an
-// uninstalled version), tagged "store".
-function candidateConfigPaths({ platform = process.platform, env = process.env, home = os.homedir(), packages } = {}) {
+// that is the file the app reads. A package can keep its config in two places:
+// %LOCALAPPDATA%\Claude-Data\<package>\ (current layout) or
+// %LOCALAPPDATA%\Packages\<package>\LocalCache\Roaming\Claude\ (older
+// layout). The "installed" candidate is the one that exists (Claude-Data wins
+// if both do); if neither file exists yet, the one whose folder exists; if
+// neither folder exists, the older layout. A second existing file of the same
+// package stays in the list as "store", so it is reported, not silently used.
+// Then the standard %APPDATA% one, then any other %LOCALAPPDATA%\Packages\
+// Claude_* folder (e.g. left over from an uninstalled version), tagged "store".
+function candidateConfigPaths({ platform = process.platform, env = process.env, home = os.homedir(), packages, exists = fs.existsSync } = {}) {
   const candidates = [];
   if (platform === "win32") {
     const installed = packages || installedClaudePackages({ platform });
-    const packagesDir = path.join(env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Packages");
-    const packageConfig = (name) => path.join(packagesDir, name, "LocalCache", "Roaming", "Claude", "claude_desktop_config.json");
-    for (const name of installed) candidates.push({ path: packageConfig(name), tag: "installed" });
+    const localAppData = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    const packagesDir = path.join(localAppData, "Packages");
+    const dataConfig = (name) => path.join(localAppData, "Claude-Data", name.toLowerCase(), "claude_desktop_config.json");
+    const roamingConfig = (name) => path.join(packagesDir, name, "LocalCache", "Roaming", "Claude", "claude_desktop_config.json");
+    const dirExists = (file) => exists(path.dirname(file));
+    // The package's config files, the one the app reads first.
+    const packageConfigs = (name) => {
+      const files = [dataConfig(name), roamingConfig(name)];
+      const pick = files.find((f) => exists(f)) || files.find(dirExists) || roamingConfig(name);
+      return [pick, ...files.filter((f) => f !== pick)];
+    };
+    for (const name of installed) {
+      const [first, ...rest] = packageConfigs(name);
+      candidates.push({ path: first, tag: "installed" });
+      for (const f of rest) if (exists(f)) candidates.push({ path: f, tag: "store" });
+    }
     const appData = env.APPDATA || path.join(home, "AppData", "Roaming");
     candidates.push({ path: path.join(appData, "Claude", "claude_desktop_config.json"), tag: "standard" });
     try {
       for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
         if (entry.isDirectory() && entry.name.startsWith("Claude_") && !installed.includes(entry.name)) {
-          candidates.push({ path: packageConfig(entry.name), tag: "store" });
+          candidates.push({ path: roamingConfig(entry.name), tag: "store" });
+          if (exists(dataConfig(entry.name))) candidates.push({ path: dataConfig(entry.name), tag: "store" });
         }
       }
     } catch {
