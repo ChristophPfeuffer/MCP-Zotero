@@ -58,10 +58,18 @@ Every file and the Claude Desktop entry are compared first: unchanged ones are
 left alone, and you're only asked when something would change. The Claude
 Desktop config is backed up before each write.
 
-The installer first prints which Claude Desktop config file it uses. If
-several exist (Windows: a standard and a Store install of Claude Desktop), it
-takes the one that already has the "zotero" entry; if that doesn't decide, it
-lists them (newest first) and asks.
+The installer first prints which Claude Desktop config file it uses. On
+Windows it asks Windows whether Claude Desktop is installed as a package
+(`Get-AppxPackage`; Store, WinGet and claude-setup.exe all install it that
+way). If so, it uses that package's file,
+`%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\Roaming\Claude\claude_desktop_config.json`,
+even if it doesn't exist yet. A `%APPDATA%\Claude\claude_desktop_config.json`
+beside it isn't read by Claude Desktop (its "Edit Config" button may still
+open it); the installer reports it and leaves it alone. Without a package, if
+several files exist, it takes the one that already has the "zotero" entry; if
+that doesn't decide, it lists them (newest first) and asks.
+`tools/check-sync-state.mjs` and `tools/compare-local-web.mjs` read the API
+key from the same file.
 
 The first run asks for the install folders (Enter keeps the default), the mode
 (Web API or local Zotero app) and the API key; later runs reuse them. A Web API

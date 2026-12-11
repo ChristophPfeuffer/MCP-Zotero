@@ -95,12 +95,38 @@ test("syncFiles / filesDiffer: only changed files are reported and copied", () =
 test("candidateConfigPaths + resolveConfigPath: standard and Store locations on Windows", () => {
   const local = tmpDir();
   fs.mkdirSync(path.join(local, "Packages", "Claude_abc123"), { recursive: true });
-  const c = lib.candidateConfigPaths({ platform: "win32", env: { APPDATA: "R", LOCALAPPDATA: local }, home: "H" });
+  const c = lib.candidateConfigPaths({ platform: "win32", env: { APPDATA: "R", LOCALAPPDATA: local }, home: "H", packages: [] });
   assert.equal(c[0].tag, "standard");
   assert.equal(c[1].tag, "store");
   assert.match(c[1].path, /Claude_abc123[\\/]LocalCache[\\/]Roaming[\\/]Claude[\\/]claude_desktop_config\.json$/);
   assert.equal(lib.resolveConfigPath(c, () => false).tag, "store", "nothing exists yet -> Store path");
   assert.equal(lib.resolveConfigPath(c, (p) => p === c[0].path).tag, "standard", "existing file wins");
+});
+
+test("installedClaudePackages: Claude package family names from Get-AppxPackage; [] off Windows or on failure", () => {
+  const calls = [];
+  const run = (cmd, args) => {
+    calls.push([cmd, ...args].join(" "));
+    return { status: 0, stdout: "Claude_pzs8sxrjxfjjc\r\nSomeVendor.ClaudeHelper_1a2b\r\n\r\nClaude_pzs8sxrjxfjjc\r\n" };
+  };
+  assert.deepEqual(lib.installedClaudePackages({ platform: "win32", run }), ["Claude_pzs8sxrjxfjjc"]);
+  assert.match(calls[0], /^powershell\.exe .*Get-AppxPackage/);
+  assert.deepEqual(lib.installedClaudePackages({ platform: "darwin", run: () => assert.fail("must not run") }), []);
+  assert.deepEqual(lib.installedClaudePackages({ platform: "win32", run: () => ({ status: 1, stdout: "" }) }), []);
+  assert.deepEqual(lib.installedClaudePackages({ platform: "win32", run: () => ({ error: new Error("ENOENT") }) }), []);
+  assert.deepEqual(lib.installedClaudePackages({ platform: "win32", run: () => { throw new Error("boom"); } }), []);
+});
+
+test("candidateConfigPaths + resolveConfigPath: an installed package wins over an existing standard file and leftover package folders", () => {
+  const local = tmpDir();
+  fs.mkdirSync(path.join(local, "Packages", "Claude_old111"), { recursive: true });
+  fs.mkdirSync(path.join(local, "Packages", "Claude_pzs8sxrjxfjjc"), { recursive: true });
+  const c = lib.candidateConfigPaths({ platform: "win32", env: { APPDATA: "R", LOCALAPPDATA: local }, home: "H", packages: ["Claude_pzs8sxrjxfjjc"] });
+  assert.deepEqual(c.map((x) => x.tag), ["installed", "standard", "store"]);
+  assert.match(c[0].path, /Claude_pzs8sxrjxfjjc[\\/]LocalCache[\\/]Roaming[\\/]Claude[\\/]claude_desktop_config\.json$/);
+  assert.match(c[2].path, /Claude_old111/);
+  const standardOnly = (p) => p === c[1].path;
+  assert.equal(lib.resolveConfigPath(c, standardOnly).tag, "installed", "stale standard file must not win");
 });
 
 test("planEntry: unchanged / new / changed (with masked key in the change list)", () => {
@@ -413,6 +439,18 @@ test("chooseConfigPath: several files, none (or several) with the entry -> liste
   assert.equal((await lib.chooseConfigPath(p, opts)).path, neu);
   assert.equal((await lib.chooseConfigPath(p, opts)).path, old);
   await assert.rejects(() => lib.chooseConfigPath(p, opts), /not one of 1–2/);
+});
+
+test("chooseConfigPath: one installed package -> its file, even if missing; other files reported, none asked", async () => {
+  const dir = tmpDir();
+  const std = configFile(dir, "std.json", { zotero: { command: "n" } });
+  const pkg = path.join(dir, "pkg.json");
+  const noAsk = { ask: async () => assert.fail("must not ask") };
+  const log = quietLog();
+  const r = await lib.chooseConfigPath(noAsk, { serverName: "zotero", candidates: [{ path: pkg, tag: "installed" }, { path: std, tag: "standard" }], log });
+  assert.deepEqual(r, { path: pkg, others: [std] });
+  assert.ok(log.lines.some((l) => l.includes("Not read by Claude Desktop") && l.includes(std)), "the stale file is reported");
+  assert.ok(log.lines.some((l) => l === `ok: Claude Desktop config: ${pkg}`));
 });
 
 test("secretFromConfigs: the server's key from another config file; null if none has one", () => {

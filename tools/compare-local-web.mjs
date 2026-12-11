@@ -11,18 +11,16 @@
 // local API has none) — the rest should be "same".
 
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
+import lib from "../installer/install-lib.cjs";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
-const configPath = () =>
-  process.platform === "win32"
-    ? join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "Claude", "claude_desktop_config.json")
-    : process.platform === "darwin"
-      ? join(homedir(), "Library", "Application Support", "Claude", "claude_desktop_config.json")
-      : join(homedir(), ".config", "Claude", "claude_desktop_config.json");
+// The file Claude Desktop reads (an installed Windows package's first) —
+// the installer's own choice, see installer/install-lib.cjs.
+const configPath = () => lib.resolveConfigPath(lib.candidateConfigPaths()).path;
 
 const G = { library_id: "6606399", library_type: "group" };
 const CALLS = [

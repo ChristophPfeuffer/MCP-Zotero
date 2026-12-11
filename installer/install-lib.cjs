@@ -123,22 +123,44 @@ function defaultTarget(name, opts) {
   return path.join(appDataRoot(opts), name);
 }
 
-// Every plausible Claude Desktop config location. On Windows a Store/MSIX
-// install redirects "Roaming" into %LOCALAPPDATA%\Packages\Claude_<id>\...,
-// so that folder is scanned for.
-function candidateConfigPaths({ platform = process.platform, env = process.env, home = os.homedir() } = {}) {
+// The Claude Desktop packages Windows has installed for this user, asked
+// from Windows itself (Get-AppxPackage), e.g. ["Claude_pzs8sxrjxfjjc"].
+// Store, WinGet and claude-setup.exe all install Claude Desktop as such a
+// package (MSIX); its config then lives in the package's redirected
+// "Roaming" folder, and %APPDATA%\Claude\ is not read (Claude's own "Edit
+// Config" button may still open that one). [] on other systems, without a
+// package, or when PowerShell can't be asked.
+function installedClaudePackages({ platform = process.platform, run = spawnSync } = {}) {
+  if (platform !== "win32") return [];
+  let r;
+  try {
+    r = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Get-AppxPackage -Name '*Claude*' | ForEach-Object { $_.PackageFamilyName }"], { encoding: "utf8", windowsHide: true, timeout: 20000 });
+  } catch {
+    return [];
+  }
+  if (!r || r.error || r.status !== 0) return [];
+  const names = String(r.stdout || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => /^Claude_[A-Za-z0-9]+$/.test(l));
+  return [...new Set(names)];
+}
+
+// Every plausible Claude Desktop config location. On Windows, an installed
+// Claude package (installedClaudePackages) comes first, tagged "installed":
+// that is the file the app reads. Then the standard %APPDATA% one, then any
+// other %LOCALAPPDATA%\Packages\Claude_* folder (e.g. left over from an
+// uninstalled version), tagged "store".
+function candidateConfigPaths({ platform = process.platform, env = process.env, home = os.homedir(), packages } = {}) {
   const candidates = [];
   if (platform === "win32") {
+    const installed = packages || installedClaudePackages({ platform });
+    const packagesDir = path.join(env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Packages");
+    const packageConfig = (name) => path.join(packagesDir, name, "LocalCache", "Roaming", "Claude", "claude_desktop_config.json");
+    for (const name of installed) candidates.push({ path: packageConfig(name), tag: "installed" });
     const appData = env.APPDATA || path.join(home, "AppData", "Roaming");
     candidates.push({ path: path.join(appData, "Claude", "claude_desktop_config.json"), tag: "standard" });
-    const packagesDir = path.join(env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Packages");
     try {
       for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
-        if (entry.isDirectory() && entry.name.startsWith("Claude_")) {
-          candidates.push({
-            path: path.join(packagesDir, entry.name, "LocalCache", "Roaming", "Claude", "claude_desktop_config.json"),
-            tag: "store",
-          });
+        if (entry.isDirectory() && entry.name.startsWith("Claude_") && !installed.includes(entry.name)) {
+          candidates.push({ path: packageConfig(entry.name), tag: "store" });
         }
       }
     } catch {
@@ -152,22 +174,35 @@ function candidateConfigPaths({ platform = process.platform, env = process.env, 
   return candidates;
 }
 
-// The first existing candidate; if none exists yet, the Store one (that's
-// where a Store app looks), else the standard one.
+// The config Claude Desktop reads: an installed package's, whether its file
+// exists yet or not; otherwise the first existing candidate; if none exists
+// yet, the Store one (that's where a Store app looks), else the standard one.
 function resolveConfigPath(candidates, exists = fs.existsSync) {
-  return candidates.find((c) => exists(c.path)) || candidates.find((c) => c.tag === "store") || candidates[0];
+  return (
+    candidates.find((c) => c.tag === "installed") ||
+    candidates.find((c) => exists(c.path)) ||
+    candidates.find((c) => c.tag === "store") ||
+    candidates[0]
+  );
 }
 
 // Which Claude Desktop config to use — always printed, never silent. With
-// one existing file (or none yet) that one / resolveConfigPath's choice.
+// exactly one installed Claude package (Windows), that package's file, without
+// asking; other existing files are reported as not read by Claude Desktop.
+// Otherwise, with one existing file (or none yet) that one / resolveConfigPath's choice.
 // With several (e.g. a standard and a Store install side by side): the one
 // that already holds this server's entry; if that doesn't decide, the files
 // are listed (newest first) and the user picks one. Returns
 // { path, others } — others: the other existing config files.
 async function chooseConfigPath(prompter, { serverName, candidates = candidateConfigPaths(), exists = fs.existsSync, read = readClaudeConfig, mtime = (p) => fs.statSync(p).mtimeMs, log = out, print = console.log } = {}) {
   const present = candidates.filter((c) => exists(c.path));
+  const installed = candidates.filter((c) => c.tag === "installed");
   let chosen;
-  if (present.length <= 1) {
+  if (installed.length === 1) {
+    chosen = installed[0];
+    log.debug("Claude Desktop is installed as a Windows package — using that package's config.");
+    for (const c of present.filter((c) => c.path !== chosen.path)) log.warn(`Not read by Claude Desktop (left as it is): ${c.path}`);
+  } else if (present.length <= 1) {
     chosen = present[0] || resolveConfigPath(candidates, exists);
   } else {
     const hasEntry = (c) => {
@@ -671,6 +706,7 @@ module.exports = {
   isYes,
   appDataRoot,
   defaultTarget,
+  installedClaudePackages,
   candidateConfigPaths,
   resolveConfigPath,
   chooseConfigPath,

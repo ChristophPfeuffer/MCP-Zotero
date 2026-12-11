@@ -13,18 +13,14 @@
 // sync, and a verdict: in sync, or why not.
 
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import lib from "../installer/install-lib.cjs";
 
 const args = process.argv.slice(2);
 const doSync = args.includes("--sync");
 const library = args.find((a) => !a.startsWith("--")) || "groups/6606399";
-const configPath =
-  process.platform === "win32"
-    ? join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "Claude", "claude_desktop_config.json")
-    : process.platform === "darwin"
-      ? join(homedir(), "Library", "Application Support", "Claude", "claude_desktop_config.json")
-      : join(homedir(), ".config", "Claude", "claude_desktop_config.json");
+// The file Claude Desktop reads (an installed Windows package's first) —
+// the installer's own choice, see installer/install-lib.cjs.
+const configPath = lib.resolveConfigPath(lib.candidateConfigPaths()).path;
 
 let apiKey = "";
 try {
